@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0.0",
+  "snapshot_id": "gh-actions-001-1797778240868",
+  "node_id": "gh-actions-001",
+  "created_at": 1797778240868,
+  "exchanges": {
+    "bitget": {
+      "file": "latest/bitget.json",
+      "record_count": 3688,
+      "instrument_count": 922
+    },
+    "gate": {
+      "file": "latest/gate.json",
+      "record_count": 3481,
+      "instrument_count": 1036
+    },
+    "okx": {
+      "file": "latest/okx.json",
+      "record_count": 1671,
+      "instrument_count": 559
+    }
+  }
+}

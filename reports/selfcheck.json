@@ -1,0 +1,116 @@
+{
+  "schema": "quant.selfcheck.v1",
+  "generated_at": 1797778241024,
+  "generated_at_iso": "2026-12-20T14:50:41.024Z",
+  "node_id": "gh-actions-001",
+  "totals": {
+    "exchanges": 3,
+    "instruments": 2517,
+    "records": 8840
+  },
+  "per_exchange": {
+    "bitget": {
+      "instruments": 922,
+      "records": 3688,
+      "avg_quality": 71.3,
+      "complete": 922,
+      "partial": 2766,
+      "types": {
+        "ticker": 922,
+        "funding_rate": 922,
+        "mark_price": 922,
+        "open_interest": 922
+      },
+      "created_at": 1797778240868
+    },
+    "gate": {
+      "instruments": 1036,
+      "records": 3481,
+      "avg_quality": 67.9,
+      "complete": 0,
+      "partial": 3481,
+      "types": {
+        "ticker": 1036,
+        "funding_rate": 815,
+        "mark_price": 815,
+        "open_interest": 815
+      },
+      "created_at": 1797778240868
+    },
+    "okx": {
+      "instruments": 559,
+      "records": 1671,
+      "avg_quality": 65,
+      "complete": 0,
+      "partial": 1671,
+      "types": {
+        "ticker": 559,
+        "open_interest": 556,
+        "funding_rate": 556
+      },
+      "created_at": 1797778240868
+    }
+  },
+  "checks": [
+    {
+      "id": "G01",
+      "name": "本机独立采集（五所）",
+      "state": "PARTIAL",
+      "detail": "exchanges_with_data=3/5 instruments=2517 records=8840 {\"bitget\":{\"instruments\":922,\"records\":3688,\"avg_quality\":71.3,\"complete\":922,\"partial\":2766,\"types\":{\"ticker\":922,\"funding_rate\":922,\"mark_price\":922,\"open_interest\":922},\"created_at\":1797778240868},\"gate\":{\"instruments\":1036,\"records\":3481,\"avg_quality\":67.9,\"complete\":0,\"partial\":3481,\"types\":{\"ticker\":1036,\"funding_rate\":815,\"mark_price\":815,\"open_interest\":815},\"created_at\":1797778240868},\"okx\":{\"instruments\":559,\"records\":1671,\"avg_quality\":65,\"complete\":0,\"partial\":1671,\"types\":{\"ticker\":559,\"open_interest\":556,\"funding_rate\":556},\"created_at\":1797778240868}}"
+    },
+    {
+      "id": "G02",
+      "name": "节点自动同步 / 历史归档",
+      "state": "PENDING",
+      "detail": "manifest history_entries=0（history 每 300s 生成；跨节点同步需第二节点）"
+    },
+    {
+      "id": "G03",
+      "name": "本机关机云端继续",
+      "state": "PENDING",
+      "detail": "需 GitHub Actions / 海外节点实际运行后验证"
+    },
+    {
+      "id": "G04",
+      "name": "双节点交叉验证",
+      "state": "PENDING",
+      "detail": "本机单节点：需第二节点最新快照目录 --b"
+    },
+    {
+      "id": "G05",
+      "name": "断网/切代理/杀进程 自愈",
+      "state": "INFO",
+      "detail": "raw_gz_files=1（Binance WS 静默自动切 REST 已实测；故障注入需专项）"
+    },
+    {
+      "id": "G06",
+      "name": "来源可追溯",
+      "state": "PASS",
+      "detail": "records_with_source_and_ts=100.00%"
+    },
+    {
+      "id": "G07",
+      "name": "COMPLETE/PARTIAL/MISSING/STALE 标记",
+      "state": "PASS",
+      "detail": "bad_status_records=0; records_by_type={\"ticker\":2517,\"mark_price\":1737,\"open_interest\":2293,\"funding_rate\":2293}"
+    },
+    {
+      "id": "G08",
+      "name": "订单簿快照+增量序列号校验",
+      "state": "NOT_IMPLEMENTED",
+      "detail": "第一批只做 ticker/mark/funding/OI"
+    },
+    {
+      "id": "G09",
+      "name": "连续运行 72 小时",
+      "state": "PENDING",
+      "detail": "需真实 72h 运行记录"
+    },
+    {
+      "id": "G10",
+      "name": "研究任务不阻塞实时采集",
+      "state": "PASS(by design)",
+      "detail": "采集引擎与 tools/ 分析脚本为独立进程"
+    }
+  ]
+}

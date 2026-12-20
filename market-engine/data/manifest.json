@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": 1797778240911,
+  "entries": [
+    {
+      "file": "latest/bitget.json",
+      "type": "latest",
+      "node_id": "gh-actions-001",
+      "created_at": 1797778240886,
+      "size_bytes": 2345208,
+      "sha256": "67077e3ae36338277c8698d03d372c05a7fa339f1e7894a4b19f849aca8e4730"
+    },
+    {
+      "file": "latest/gate.json",
+      "type": "latest",
+      "node_id": "gh-actions-001",
+      "created_at": 1797778240903,
+      "size_bytes": 2168077,
+      "sha256": "dbc98aa4e84282465f76084ebd149b2f35fd686c28e94dd68e4424ae778e618d"
+    },
+    {
+      "file": "latest/okx.json",
+      "type": "latest",
+      "node_id": "gh-actions-001",
+      "created_at": 1797778240910,
+      "size_bytes": 1056141,
+      "sha256": "80bc9ddc3f653cd16b6d459b9c86a79888c3953fc8f8babb5700bf51aa3dd2db"
+    },
+    {
+      "file": "latest/index.json",
+      "type": "latest",
+      "node_id": "gh-actions-001",
+      "created_at": 1797778240911,
+      "size_bytes": 505,
+      "sha256": "b0f3b8ebab64b5220e1aefddce6cc47e751517f2db8b41f7f7ff702f332d05c5"
+    }
+  ]
+}
