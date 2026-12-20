@@ -10,6 +10,10 @@ export interface ResilientWsConfig {
   heartbeat?: (ws: WebSocket) => void;
   heartbeatMs?: number;
   silentMs?: number;
+  /** Called after every successful websocket open; reconnect=false on the first open of this process. */
+  onOpen?: (ws: WebSocket, reconnect: boolean) => void;
+  /** Called when the socket closes (before the reconnect delay). */
+  onClose?: () => void;
 }
 
 /** Owns the socket lifecycle. A single exchange failing never affects other adapters. */
@@ -21,6 +25,7 @@ export function startResilientWs(config: ResilientWsConfig): () => Promise<void>
   let watchdogTimer: NodeJS.Timeout | null = null;
   let attempt = 0;
   let lastMessageAt = 0;
+  let openedOnce = false;
   let closeResolve: (() => void) | undefined;
   const done = new Promise<void>(resolve => { closeResolve = resolve; });
 
@@ -56,6 +61,8 @@ export function startResilientWs(config: ResilientWsConfig): () => Promise<void>
       attempt = 0;
       lastMessageAt = Date.now();
       console.log(`[${config.name}] websocket connected: ${config.url}`);
+      try { config.onOpen?.(ws, openedOnce); } catch { /* listener errors must not break the socket */ }
+      openedOnce = true;
       try { config.subscribe(ws); } catch (error) { console.error(`[${config.name}] subscribe failed`, error); ws.terminate(); return; }
       if (config.heartbeat) {
         heartbeatTimer = setInterval(() => {
@@ -81,6 +88,7 @@ export function startResilientWs(config: ResilientWsConfig): () => Promise<void>
       clearTimeout(connectTimeout);
       clearSocketTimers();
       if (socket === ws) socket = null;
+      try { config.onClose?.(); } catch { /* ignore */ }
       if (!stopped) schedule();
     });
   };
