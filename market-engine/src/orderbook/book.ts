@@ -13,6 +13,8 @@ export interface RawBook {
   transport: BookTransport;
   seq: number | null;
   prevSeq: number | null;
+  /** Set by a collector when the local book was invalidated and is awaiting a fresh full snapshot (must not be published as VALID). */
+  resyncState?: "RESYNCING" | null;
 }
 
 // Unified contract specification (GPT review 2026-12-21: G08 only admits USDT linear perpetuals).
@@ -152,6 +154,10 @@ function depthLayer(bids: Array<[number, number]>, asks: Array<[number, number]>
   if (b.length < n || a.length < n) {
     return { available: false, imbalance_notional: null, imbalance: null, bid_notional: null, ask_notional: null, levels_used: Math.min(b.length, a.length), reason: "INSUFFICIENT_DEPTH" };
   }
+  const sideOk = (lv: Array<[number, number]>, desc: boolean): boolean => lv.every(([p, sz], i) => Number.isFinite(p) && Number.isFinite(sz) && p > 0 && sz > 0 && (i === 0 || (desc ? p < lv[i - 1][0] : p > lv[i - 1][0])));
+  if (!sideOk(b, true) || !sideOk(a, false)) {
+    return { available: false, imbalance_notional: null, imbalance: null, bid_notional: null, ask_notional: null, levels_used: n, reason: "INVALID_ORDER" };
+  }
   const bidN = b.reduce((s, [p, sz]) => s + p * sz, 0);
   const askN = a.reduce((s, [p, sz]) => s + p * sz, 0);
   const bidS = b.reduce((s, [, sz]) => s + sz, 0);
@@ -179,8 +185,9 @@ export function validateBook(bids: Array<[number, number]>, asks: Array<[number,
   const finitePositive = (lv: Array<[number, number]>): boolean => lv.every(([p, s]) => Number.isFinite(p) && Number.isFinite(s) && p > 0 && s > 0);
   if (!finitePositive(bids)) reasons.push("BAD_BID_VALUES");
   if (!finitePositive(asks)) reasons.push("BAD_ASK_VALUES");
-  for (let i = 1; i < bids.length; i += 1) if (bids[i][0] > bids[i - 1][0]) { reasons.push("BIDS_NOT_DESC"); break; }
-  for (let i = 1; i < asks.length; i += 1) if (asks[i][0] < asks[i - 1][0]) { reasons.push("ASKS_NOT_ASC"); break; }
+  // strict ordering: duplicate price levels are abnormal (same price must be aggregated into one level).
+  for (let i = 1; i < bids.length; i += 1) if (bids[i][0] >= bids[i - 1][0]) { reasons.push("BIDS_NOT_STRICTLY_DESC"); break; }
+  for (let i = 1; i < asks.length; i += 1) if (asks[i][0] <= asks[i - 1][0]) { reasons.push("ASKS_NOT_STRICTLY_ASC"); break; }
   if (bids.length && asks.length && bids[0][0] >= asks[0][0]) reasons.push("CROSSED");
   return { valid: reasons.length === 0, reasons };
 }
