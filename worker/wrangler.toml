@@ -1,0 +1,9 @@
+name = "quant-platform-gateway"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+GITHUB_RAW_BASE = "https://raw.githubusercontent.com/OWNER/REPO/main/data"
+CACHE_TTL_SEC = "15"
+ALLOW_ORIGIN = "*"
