@@ -1,0 +1,84 @@
+name: quant-collector
+
+# G02/G03/G09 evidence path: run the market-engine on a GitHub-hosted runner (US, free).
+# - schedule: short run (~90s) every 30 min; artifacts kept 90 days
+# - workflow_dispatch: manual run, optional duration + push to branch `data-latest`
+#
+# NOTE: GitHub-hosted runners are in the US. Binance fapi answers HTTP 451 to US IPs, so binance will
+# have no data there while the other 4 exchanges still collect. For a true 72h (G09) run with Binance,
+# use an overseas VPS (Singapore/Tokyo) and the same commands.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "collection seconds"
+        default: "90"
+      node_id:
+        description: "node id"
+        default: "gh-actions-001"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: quant-collector
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Configure node id
+        env:
+          QUANT_NODE_ID: ${{ github.event.inputs.node_id || 'gh-actions-001' }}
+        run: |
+          jq --arg nid "$QUANT_NODE_ID" '.node.id = $nid | .proxy = null' config/exchanges.json > config/exchanges.tmp.json
+          mv config/exchanges.tmp.json config/exchanges.json
+
+      - name: Install + build engine
+        working-directory: market-engine
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc
+
+      - name: Run collector (graceful SIGINT via timeout)
+        env:
+          DURATION: ${{ github.event.inputs.duration || '90' }}
+        run: |
+          mkdir -p logs
+          timeout -s INT "$DURATION" node dist/index.js 2>&1 | tee "logs/run-${{ github.run_id }}.log" || true
+
+      - name: Self-check
+        run: node tools/selfcheck.mjs || true
+
+      - name: Upload result artifact (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quant-data-${{ github.run_id }}
+          retention-days: 90
+          path: |
+            market-engine/data/latest
+            market-engine/data/manifest.json
+            reports/
+            logs/run-${{ github.run_id }}.log
+          if-no-files-found: warn
+
+      - name: Publish snapshots to branch data-latest (manual runs only)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          git config user.name "quant-bot"
+          git config user.email "quant-bot@users.noreply.github.com"
+          git add -f market-engine/data/latest market-engine/data/manifest.json reports/selfcheck.json 2>/dev/null || true
+          git commit -m "data: snapshot run ${{ github.run_id }}" || exit 0
+          git push -f origin HEAD:data-latest
