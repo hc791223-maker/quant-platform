@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "start": "node dist/index.js",
-    "orderbook": "node dist/orderbook.js"
+    "orderbook": "node dist/orderbook.js",
+    "test:orderbook": "node ../tools/ob-unit-tests.mjs"
   },
   "dependencies": {
     "ws": "8.18.3",
