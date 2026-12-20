@@ -52,6 +52,7 @@ jobs:
           npx tsc
 
       - name: Run collector (graceful SIGINT via timeout)
+        working-directory: market-engine
         env:
           DURATION: ${{ github.event.inputs.duration || '90' }}
         run: |
@@ -71,7 +72,7 @@ jobs:
             market-engine/data/latest
             market-engine/data/manifest.json
             reports/
-            logs/run-${{ github.run_id }}.log
+            market-engine/logs/run-${{ github.run_id }}.log
           if-no-files-found: warn
 
       - name: Publish snapshots to branch data-latest (manual runs only)
