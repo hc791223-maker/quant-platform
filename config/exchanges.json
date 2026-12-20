@@ -1,0 +1,64 @@
+{
+  "version": "1.0.0",
+  "node": {
+    "id": "node-local-001",
+    "region": "local",
+    "role": "collector",
+    "environment": "production"
+  },
+  "collection": {
+    "market_type": "USDT_PERPETUAL",
+    "enable_ticker": true,
+    "enable_mark_price": true,
+    "enable_open_interest": true,
+    "enable_funding_rate": true,
+    "snapshot_interval_ms": 15000,
+    "stale_threshold_ms": 15000,
+    "history_interval_ms": 300000,
+    "jsonl_flush_interval_ms": 1000,
+    "max_symbols_per_subscription": 50,
+    "raw_sample_interval_ms": 15000,
+    "raw_retention_days": 7,
+    "history_retention_days": 30,
+    "manifest_history_limit": 500
+  },
+  "exchanges": {
+    "binance": {
+      "enabled": true,
+      "market": "usdt_perpetual",
+      "ws": "wss://fstream.binance.com",
+      "rest": "https://fapi.binance.com",
+      "all_market_ticker": true,
+      "all_market_mark_price": true
+    },
+    "okx": {
+      "enabled": true,
+      "market": "SWAP",
+      "ws": "wss://ws.okx.com:8443/ws/v5/public",
+      "rest": "https://www.okx.com",
+      "all_market_ticker": false
+    },
+    "bybit": {
+      "enabled": true,
+      "market": "linear",
+      "ws": "wss://stream.bybit.com/v5/public/linear",
+      "rest": "https://api.bybit.com",
+      "all_market_ticker": false
+    },
+    "bitget": {
+      "enabled": true,
+      "market": "USDT-FUTURES",
+      "ws": "wss://ws.bitget.com/v2/ws/public",
+      "rest": "https://api.bitget.com",
+      "all_market_ticker": false
+    },
+    "gate": {
+      "enabled": true,
+      "market": "usdt",
+      "ws": "wss://fx-ws.gateio.ws/v4/ws/usdt",
+      "rest": "https://api.gateio.ws/api/v4",
+      "all_market_ticker": false
+    }
+  },
+  "proxy": null
+}
