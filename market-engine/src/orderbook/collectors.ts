@@ -15,6 +15,15 @@ export interface CollectorStats {
   reconnects: number;
   resyncs?: number;
   seq_regressions?: number;
+  ws_snapshots?: number;
+  book_reinitializations?: number;
+  resync_attempts?: number;
+  resync_successes?: number;
+  resync_failures?: number;
+  reconnect_recovery_ms?: number | null;
+  reconnect_recovery_max_ms?: number | null;
+  reconnect_recovery_failures?: number;
+  delta_buffer_overflow?: number;
   last_error: string | null;
   per_symbol?: Record<string, SymbolStat>;
 }
@@ -75,21 +84,36 @@ export function startOkxOrderBook(symbols: string[], nodeId: string, net: Networ
   return stop;
 }
 
-// ---------------- Bybit: orderbook.50.<symbol> snapshot + delta; u continuity; delta buffer during REST resync ----------------
+// ---------------- Bybit: orderbook.50.<symbol> snapshot + delta; WS snapshot is the only rebuild source (GPT P0-1..P0-3) ----------------
+// Rules: a WS snapshot always resets the local book; u=1 is a re-initialisation signal -> book becomes RESYNCING immediately;
+// any sequence gap/regression -> book becomes RESYNCING (old levels are never published as VALID); recovery = unsubscribe+resubscribe
+// (then full socket reconnect after repeated failures) and only a fresh full WS snapshot returns the book to VALID.
 export function startBybitOrderBook(symbols: string[], nodeId: string, net: NetworkClients, onBook: BookHandler, stats: CollectorStats): () => Promise<void> {
   const bids = new Map<string, Map<number, number>>();
   const asks = new Map<string, Map<number, number>>();
   const lastSeq = new Map<string, number>();
-  const lastU = new Map<string, bigint>(); // per-symbol update id; delta must be prevU + 1, u=1 means re-initialisation
-  const resyncing = new Set<string>();
-  const resyncScheduled = new Set<string>();
+  const lastU = new Map<string, bigint>();
+  const lastTs = new Map<string, number | null>();
+  const resyncing = new Set<string>(symbols); // initial state: wait for first WS snapshot
+  const resyncTracked = new Set<string>();    // symbols whose ongoing recovery counts as a resync attempt
   const buffer = new Map<string, Array<{ u: bigint | null; b: Array<[number, number]>; a: Array<[number, number]>; seq: number; ts: number | null }>>();
-  const retryTimers = new Set<NodeJS.Timeout>();
+  const subscribeTries = new Map<string, number>();
+  const retryTimers = new Map<string, NodeJS.Timeout>();
+  let currentWs: import("ws").default | null = null;
   let stopped = false;
+  let pendingReconnectAt: number | null = null;
+  let recoveryFailureCounted = false;
+  const MAX_BUFFER = 2000;
+  const MAX_RESUBSCRIBE = 5;
+
+  const inc = (key: "ws_snapshots" | "book_reinitializations" | "resync_attempts" | "resync_successes" | "resync_failures" | "reconnect_recovery_failures" | "delta_buffer_overflow"): void => {
+    stats[key] = (stats[key] ?? 0) + 1;
+  };
 
   const emit = (s: string, ts: number | null, seq: number, prevSeq: number | null): void => {
     const bm = bids.get(s); const am = asks.get(s);
     if (!bm || !am) return;
+    lastTs.set(s, ts);
     onBook({
       exchange: "bybit", nativeSymbol: s,
       bids: levelsFromMap(bm, true, 50), asks: levelsFromMap(am, false, 50),
@@ -98,65 +122,94 @@ export function startBybitOrderBook(symbols: string[], nodeId: string, net: Netw
     });
   };
 
-  const scheduleResync = (s: string): void => {
-    if (stopped || resyncScheduled.has(s) || resyncing.has(s)) return;
-    resyncScheduled.add(s);
-    const t = setTimeout(() => { retryTimers.delete(t); resyncScheduled.delete(s); void resync(s); }, 1000);
-    retryTimers.add(t);
+  // Publish an explicit invalid marker so the old book cannot masquerade as VALID while awaiting a snapshot.
+  const publishResyncing = (s: string): void => {
+    onBook({
+      exchange: "bybit", nativeSymbol: s, bids: [], asks: [],
+      exchangeTs: lastTs.get(s) ?? null, exchangeTsBasis: null, recvTs: Date.now(), transport: "websocket",
+      seq: null, prevSeq: null, resyncState: "RESYNCING"
+    });
   };
 
-  const resync = async (s: string): Promise<void> => {
-    if (stopped || resyncing.has(s)) return;
-    resyncing.add(s);
-    buffer.set(s, []);
-    try {
-      const r = await net.fetchJson<Record<string, any>>(
-        `https://api.bybit.com/v5/market/orderbook?category=linear&symbol=${encodeURIComponent(s)}&limit=50`
-      );
-      const res = r?.result;
-      if (!res || !/^\d+$/.test(String(res.u ?? ""))) throw new Error(`bad snapshot ${String(r?.retMsg ?? "")}`);
-      const bidMap = new Map<number, number>();
-      const askMap = new Map<number, number>();
-      applyDelta(bidMap, toDeltaLevels(res.b));
-      applyDelta(askMap, toDeltaLevels(res.a));
-      let curU = BigInt(String(res.u));
-      const snapSeq = num(res.seq);
-      let curSeq = snapSeq;
-      // OB-02: replay deltas buffered while the REST snapshot was in flight.
-      const buf = (buffer.get(s) ?? []).slice().sort((x, y) => (x.u === null ? 1 : y.u === null ? -1 : x.u < y.u ? -1 : x.u > y.u ? 1 : 0));
-      let applied = 0;
-      let gap = false;
-      for (const d of buf) {
-        if (d.u === null) continue;
-        if (d.u <= curU) continue; // already reflected in snapshot
-        if (d.u === curU + 1n) {
-          applyDelta(bidMap, d.b); applyDelta(askMap, d.a);
-          curU = d.u;
-          if (d.seq) curSeq = d.seq;
-          applied += 1;
-        } else { gap = true; break; }
+  const clearRetry = (s: string): void => {
+    const t = retryTimers.get(s);
+    if (t) { clearTimeout(t); retryTimers.delete(s); }
+  };
+
+  const armResubscribe = (s: string, delayMs: number): void => {
+    clearRetry(s);
+    const t = setTimeout(() => {
+      retryTimers.delete(s);
+      if (stopped || !resyncing.has(s)) return;
+      const tries = subscribeTries.get(s) ?? 0;
+      if (tries >= MAX_RESUBSCRIBE) {
+        inc("resync_failures");
+        resyncTracked.delete(s);
+        subscribeTries.delete(s);
+        if (currentWs && currentWs.readyState === 1) { try { currentWs.close(); } catch { /* ignore */ } }
+        armResubscribe(s, 4000); // after reconnect the fresh snapshot is the last recovery path
+        return;
       }
-      bids.set(s, bidMap); asks.set(s, askMap);
-      lastU.set(s, curU); lastSeq.set(s, curSeq);
-      stats.resyncs = (stats.resyncs ?? 0) + 1;
-      stats.last_error = `resynced ${s} at u=${curU}${applied ? ` (+${applied} buffered deltas)` : ""}${gap ? " gap-in-buffer" : ""}`.slice(0, 200);
+      subscribeTries.set(s, tries + 1);
+      if (currentWs && currentWs.readyState === 1) {
+        const topic = `orderbook.50.${s}`;
+        try {
+          currentWs.send(JSON.stringify({ op: "unsubscribe", args: [topic] }));
+          currentWs.send(JSON.stringify({ op: "subscribe", args: [topic] }));
+        } catch { /* socket will close and reconnect */ }
+      }
+      armResubscribe(s, 2500);
+    }, delayMs);
+    retryTimers.set(s, t);
+  };
+
+  const markResyncing = (s: string, countAttempt: boolean, delayMs: number): void => {
+    if (stopped) return;
+    const first = !resyncing.has(s);
+    resyncing.add(s);
+    if (countAttempt && !resyncTracked.has(s)) { resyncTracked.add(s); inc("resync_attempts"); }
+    if (first || !bids.has(s)) {
+      bids.delete(s); asks.delete(s); lastU.delete(s); lastSeq.delete(s);
       buffer.set(s, []);
-      resyncing.delete(s);
-      emit(s, num(res.ts ?? 0) || null, curSeq, null); // publish rebuilt book immediately (prevSeq unknown against REST snapshot)
-      if (gap) scheduleResync(s); // window missed while snapshot in flight -> one more round
-    } catch (e) {
-      stats.errors += 1; stats.last_error = `resync ${s}: ${String(e).slice(0, 140)}`;
-      buffer.set(s, []);
-      resyncing.delete(s);
-      bids.delete(s); asks.delete(s); lastU.delete(s);
-      scheduleResync(s);
+      subscribeTries.set(s, 1);
+      publishResyncing(s);
+      if (countAttempt) armResubscribe(s, delayMs);
     }
+  };
+
+  const checkReconnectRecovery = (): void => {
+    if (pendingReconnectAt === null) return;
+    const stillDown = symbols.some(s => resyncing.has(s));
+    if (stillDown) return;
+    const ms = Math.max(0, Date.now() - pendingReconnectAt);
+    stats.reconnect_recovery_ms = ms;
+    stats.reconnect_recovery_max_ms = Math.max(stats.reconnect_recovery_max_ms ?? 0, ms);
+    pendingReconnectAt = null;
+    recoveryFailureCounted = false;
   };
 
   const stop = startResilientWs({
     name: "OB-BYBIT",
     url: "wss://stream.bybit.com/v5/public/linear",
     options: adapterOptions(nodeId, symbols, net),
+    onOpen: (ws, reconnect) => {
+      currentWs = ws;
+      if (reconnect) stats.reconnects += 1;
+    },
+    onClose: () => {
+      if (stopped) return;
+      if (pendingReconnectAt !== null && !recoveryFailureCounted) { inc("reconnect_recovery_failures"); recoveryFailureCounted = true; }
+      if (pendingReconnectAt === null) pendingReconnectAt = Date.now();
+      for (const s of symbols) {
+        clearRetry(s);
+        bids.delete(s); asks.delete(s); lastU.delete(s); lastSeq.delete(s);
+        buffer.set(s, []);
+        resyncTracked.delete(s);
+        subscribeTries.delete(s);
+        resyncing.add(s);
+        publishResyncing(s); // old levels must not survive the disconnect
+      }
+    },
     subscribe: ws => {
       const args = symbols.map(s => `orderbook.50.${s}`);
       for (let i = 0; i < args.length; i += 10) ws.send(JSON.stringify({ op: "subscribe", args: args.slice(i, i + 10) }));
@@ -167,7 +220,7 @@ export function startBybitOrderBook(symbols: string[], nodeId: string, net: Netw
       stats.messages++;
       try {
         const msg = JSON.parse(raw.toString()) as Record<string, any>;
-        if (msg?.op === "subscribe") return;
+        if (msg?.op === "subscribe" || msg?.op === "unsubscribe") return;
         const topic = String(msg?.topic ?? "");
         if (!topic.startsWith("orderbook.50.")) return;
         const d = msg?.data;
@@ -177,43 +230,55 @@ export function startBybitOrderBook(symbols: string[], nodeId: string, net: Netw
         const seq = num(d.seq);
         const uRaw = String(d.u ?? "");
         const u = /^\d+$/.test(uRaw) ? BigInt(uRaw) : null;
-        let prevForMsg: number | null = null;
+        const ts = num(d.ts ?? msg.ts) || null;
         if (type === "snapshot") {
+          // Every WS snapshot resets the local book (official rule); u=1 snapshot is a re-initialisation after restart/precision change.
+          if (u === 1n) inc("book_reinitializations");
           const bidMap = new Map<number, number>();
           const askMap = new Map<number, number>();
           applyDelta(bidMap, toDeltaLevels(d.b));
           applyDelta(askMap, toDeltaLevels(d.a));
           bids.set(s, bidMap); asks.set(s, askMap);
           lastSeq.set(s, seq);
-          if (u !== null) lastU.set(s, u);
+          if (u !== null) lastU.set(s, u); else lastU.delete(s);
           buffer.set(s, []);
-        } else if (type === "delta") {
-          // OB-02: while a REST resync is in flight, buffer incoming deltas instead of dropping them.
-          if (resyncing.has(s)) {
-            const buf = buffer.get(s);
-            if (buf && buf.length < 2000) buf.push({ u, b: toDeltaLevels(d.b), a: toDeltaLevels(d.a), seq, ts: num(d.ts ?? msg.ts) || null });
-            return;
-          }
-          const bidMap = bids.get(s); const askMap = asks.get(s);
-          const prevU = lastU.get(s);
-          if (!bidMap || !askMap || prevU === undefined || u === null) { void resync(s); return; }
-          // OB-01: Bybit resets u to 1 after service restart / precision change -> treat as re-initialisation.
-          if (u === 1n) { void resync(s); return; }
-          if (u <= prevU) { stats.errors++; stats.last_error = `stale u ${s} ${u}<=${prevU}`.slice(0, 200); return; }
-          if (u > prevU + 1n) { void resync(s); return; } // gap: rebuild from REST snapshot (+ buffered deltas)
-          prevForMsg = lastSeq.get(s) ?? null;
-          applyDelta(bidMap, toDeltaLevels(d.b));
-          applyDelta(askMap, toDeltaLevels(d.a));
-          lastSeq.set(s, seq);
-          lastU.set(s, u);
-        } else return;
-        emit(s, num(d.ts ?? msg.ts) || null, seq, prevForMsg);
+          clearRetry(s);
+          subscribeTries.delete(s);
+          resyncing.delete(s);
+          inc("ws_snapshots");
+          if (resyncTracked.delete(s)) inc("resync_successes");
+          emit(s, ts, seq, null);
+          checkReconnectRecovery();
+          return;
+        }
+        if (type !== "delta") return;
+        if (resyncing.has(s)) {
+          // Buffer while RESYNCING (used for diagnostics only; the next full snapshot resets the book). Overflow is never silent.
+          const buf = buffer.get(s);
+          if (buf && buf.length < MAX_BUFFER) buf.push({ u, b: toDeltaLevels(d.b), a: toDeltaLevels(d.a), seq, ts });
+          else inc("delta_buffer_overflow");
+          return;
+        }
+        const bidMap = bids.get(s); const askMap = asks.get(s);
+        const prevU = lastU.get(s);
+        if (!bidMap || !askMap || prevU === undefined || u === null) { markResyncing(s, true, 50); return; }
+        if (u === 1n) { inc("book_reinitializations"); markResyncing(s, true, 50); return; }
+        if (u === prevU) return; // duplicate delta, already applied
+        if (u < prevU) { bumpSeqRegression(stats, `bybit u regressed ${s} ${u}<${prevU}`); markResyncing(s, true, 50); return; }
+        if (u > prevU + 1n) { markResyncing(s, true, 50); return; } // gap: old book invalid at once, wait for fresh WS snapshot
+        const prevForMsg = lastSeq.get(s) ?? null;
+        applyDelta(bidMap, toDeltaLevels(d.b));
+        applyDelta(askMap, toDeltaLevels(d.a));
+        lastSeq.set(s, seq);
+        lastU.set(s, u);
+        emit(s, ts, seq, prevForMsg);
       } catch (e) { stats.errors++; stats.last_error = String(e).slice(0, 200); }
     }
   });
+  for (const s of symbols) buffer.set(s, []);
   return async () => {
     stopped = true;
-    for (const t of retryTimers) clearTimeout(t);
+    for (const t of retryTimers.values()) clearTimeout(t);
     retryTimers.clear();
     await stop();
   };
@@ -276,7 +341,12 @@ function startRestPoller(
   intervalMs: number
 ): () => Promise<void> {
   let stopped = false;
-  const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+  // Interruptible sleep so shutdown can wait for every poller loop to exit without waiting out a 10s backoff.
+  const wakeTimers = new Set<{ t: NodeJS.Timeout; r: () => void }>();
+  const sleep = (ms: number): Promise<void> => new Promise<void>(resolve => {
+    const entry = { t: setTimeout(() => { wakeTimers.delete(entry); resolve(); }, ms), r: resolve };
+    wakeTimers.add(entry);
+  });
   const per: Record<string, SymbolStat> = {};
   stats.per_symbol = per;
   const lastIds = new Map<string, number>();
@@ -346,14 +416,23 @@ function startRestPoller(
         ss.errors += 1; stats.errors += 1; stats.last_error = `${symbol}: ${String(e).slice(0, 150)}`;
         errBackoff = Math.min(10000, errBackoff === 0 ? 500 : errBackoff * 2);
       }
-      const elapsed = Date.now() - t0;
-      const target = errBackoff > 0 ? errBackoff : intervalMs;
-      await sleep(Math.max(50, target - elapsed));
+      // P0-4: success keeps the normal cadence (intervalMs - elapsed); failure waits the FULL backoff starting from the failure moment.
+      if (errBackoff > 0) {
+        await sleep(errBackoff);
+      } else {
+        const elapsed = Date.now() - t0;
+        await sleep(Math.max(50, intervalMs - elapsed));
+      }
     }
   };
   void nodeId;
-  void Promise.all(symbols.map((s, i) => runSymbol(s, Math.floor((i * intervalMs) / Math.max(1, symbols.length)))));
-  return async () => { stopped = true; };
+  const loops = symbols.map((s, i) => runSymbol(s, Math.floor((i * intervalMs) / Math.max(1, symbols.length))));
+  return async () => {
+    stopped = true;
+    for (const t of wakeTimers) { clearTimeout(t.t); t.r(); }
+    wakeTimers.clear();
+    await Promise.allSettled(loops);
+  };
 }
 
 export function startGateOrderBook(symbols: string[], nodeId: string, net: NetworkClients, onBook: BookHandler, stats: CollectorStats, intervalMs = 1000): () => Promise<void> {
