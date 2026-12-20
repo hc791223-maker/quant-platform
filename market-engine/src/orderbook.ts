@@ -379,7 +379,7 @@ function statusSample(): Record<string, any> {
       rest_updates: restUpdates, rest_errors: restErrors, rest_avg_interval_ms: restAvg, rest_max_interval_ms: restMax
     };
   }
-  return { timestamp: now, iso: new Date(now).toISOString(), process_uptime_s: Math.round(process.uptime()), rss_memory: process.memoryUsage().rss, exchanges };
+  return { timestamp: now, iso: new Date(now).toISOString(), process_started_at: now - Math.round(process.uptime() * 1000), process_uptime_s: Math.round(process.uptime()), rss_memory: process.memoryUsage().rss, exchanges };
 }
 async function appendStatusLine(): Promise<void> {
   try { await appendFile(statusLogFile, JSON.stringify(statusSample()) + "\n"); } catch (e) { console.error("[OB] status log failed:", String(e).slice(0, 140)); }
