@@ -2,7 +2,7 @@
 // Watches top-N USDT linear perpetual contracts per exchange, rebuilds books, computes native metrics + unified L1/L5/L10/L20
 // notional depth layers, writes data/orderbook/latest/<exchange>.json (+index) every snapshot_interval_ms and gz history
 // every history_interval_ms. Graceful stop via runtime/stop-ob.request.
-import { readFile, mkdir, writeFile, rename, rm } from "node:fs/promises";
+import { readFile, mkdir, writeFile, rename, rm, appendFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import path from "node:path";
@@ -74,12 +74,26 @@ function specFor(exchange: string, symbol: string): ContractSpec | undefined {
   return specs.get(exchange)?.get(symbol);
 }
 
+// Contract-spec fetches are startup-critical: retry transient proxy/network failures with a hard timeout.
+async function fetchJsonRetry<T>(url: string, attempts = 4, timeoutMs = 20000): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await net.fetchJson<T>(url, { signal: AbortSignal.timeout(timeoutMs) });
+    } catch (e) {
+      lastErr = e;
+      if (i < attempts - 1) await new Promise<void>(resolve => setTimeout(resolve, 1200 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 async function loadContractSpecs(): Promise<void> {
   if (cfg.exchanges?.okx !== false) {
     const map = specs.get("okx")!;
     let total = 0;
     try {
-      const r = await net.fetchJson<Record<string, any>>("https://www.okx.com/api/v5/public/instruments?instType=SWAP");
+      const r = await fetchJsonRetry<Record<string, any>>("https://www.okx.com/api/v5/public/instruments?instType=SWAP");
       const rows = Array.isArray(r?.data) ? r.data : [];
       total = rows.length;
       for (const it of rows) {
@@ -101,24 +115,27 @@ async function loadContractSpecs(): Promise<void> {
   }
   if (cfg.exchanges?.gate !== false) {
     const map = specs.get("gate")!;
-    let total = 0;
+    let total = 0; let statusUnknown = 0;
     try {
-      const r = await net.fetchJson<unknown>("https://api.gateio.ws/api/v4/futures/usdt/contracts");
+      const r = await fetchJsonRetry<unknown>("https://api.gateio.ws/api/v4/futures/usdt/contracts");
       const rows = (Array.isArray(r) ? r : []) as Array<Record<string, any>>;
       total = rows.length;
       for (const it of rows) {
         const name = String(it.name ?? "");
         const baseAsset = name.split("_")[0];
         const qm = Number(it.quanto_multiplier);
-        // Gate /futures/usdt/contracts 只返回 USDT 结算永续（无 settle 字段，结算币由端点决定）；要求 direct 线性、乘数>0、可交易。
-        const ok = String(it.type ?? "") === "direct" && qm > 0 && (it.status === undefined || String(it.status) === "trading");
+        // Gate /futures/usdt/contracts 只返回 USDT 结算永续（无 settle 字段，结算币由端点决定）；要求 direct 线性、乘数>0。
+        // P0-6: status 缺失不得默认放行，记 SPEC_STATUS_UNKNOWN 并排除；只接受 status === "trading"。
+        const status = String(it.status ?? "");
+        if (!status) { statusUnknown += 1; continue; }
+        const ok = String(it.type ?? "") === "direct" && qm > 0 && status === "trading";
         if (!ok || !baseAsset) continue;
         map.set(name, {
           exchange: "gate", nativeSymbol: name, baseAsset, quoteAsset: "USDT", settleAsset: "USDT",
           contractType: "linear_perpetual", sizeUnit: "contracts", baseMultiplier: qm, linear: true
         });
       }
-      console.log(`[OB] Gate contract specs: ${map.size} valid / ${total} total (endpoint=usdt, type=direct, status=trading, quanto_multiplier>0)`);
+      console.log(`[OB] Gate contract specs: ${map.size} valid / ${total} total (endpoint=usdt, type=direct, status=trading, quanto_multiplier>0); SPEC_STATUS_UNKNOWN=${statusUnknown} excluded`);
     } catch (e) {
       console.error("[OB] Gate contract spec fetch failed (gate order book disabled this run):", String(e).slice(0, 140));
     }
@@ -224,18 +241,20 @@ function buildExchangePayload(exchange: string, now: number): Record<string, any
     const bids = b.bids.slice(0, wantLevels);
     const asks = b.asks.slice(0, wantLevels);
     const metrics = calcMetrics(bids, asks);
-    const check = validateBook(bids, asks);
+    const resyncing = b.resyncState === "RESYNCING";
+    const check = resyncing ? { valid: false, reasons: ["RESYNCING"] } : validateBook(bids, asks);
     const age = now - b.recvTs;
     const stale = age > staleThreshold;
-    const status = stale ? "STALE" : (check.valid ? "OK" : "INVALID");
-    if (status === "OK") okCount++; else if (stale) staleCount++; else invalidCount++;
+    // RESYNCING is never downgraded to STALE: it is explicitly INVALID until a fresh snapshot arrives.
+    const status = resyncing ? "INVALID" : (stale ? "STALE" : (check.valid ? "OK" : "INVALID"));
+    if (status === "OK") okCount++; else if (status === "STALE") staleCount++; else invalidCount++;
     const cred = status === "OK"
       ? { level: "L2", status: "VALID" }
       : (status === "STALE" ? { level: "L1", status: "DEGRADED" } : { level: "L0", status: "INVALID" });
     out[item.instrumentId] = {
       schema_version: SCHEMA_VERSION,
       exchange, instrument_id: item.instrumentId, native_symbol: item.symbol,
-      status, valid: status === "OK", invalid_reasons: check.reasons,
+      status, valid: status === "OK", invalid_reasons: check.reasons, resync_state: b.resyncState ?? null,
       updated_at: b.recvTs, age_ms: Math.max(0, age),
       exchange_ts: b.exchangeTs, exchange_ts_basis: b.exchangeTsBasis,
       transport: b.transport, seq: b.seq, prev_seq: b.prevSeq,
@@ -263,6 +282,9 @@ function buildExchangePayload(exchange: string, now: number): Record<string, any
   };
 }
 
+// G09 audit counters: every history write attempt is accounted for (no silent skipping).
+const historyStats = { write_success: 0, write_errors: 0, skipped: 0, last_success_at: null as number | null };
+
 async function writeLatest(): Promise<void> {
   const now = Date.now();
   await mkdir(latestDir, { recursive: true });
@@ -278,10 +300,16 @@ async function writeLatest(): Promise<void> {
       credibility: payload.credibility,
       stats: {
         messages: st.messages, errors: st.errors, reconnects: st.reconnects, resyncs: st.resyncs ?? 0,
-        seq_regressions: st.seq_regressions ?? 0, last_error: st.last_error, per_symbol: st.per_symbol ?? null
+        seq_regressions: st.seq_regressions ?? 0,
+        ws_snapshots: st.ws_snapshots ?? 0, book_reinitializations: st.book_reinitializations ?? 0,
+        resync_attempts: st.resync_attempts ?? 0, resync_successes: st.resync_successes ?? 0, resync_failures: st.resync_failures ?? 0,
+        reconnect_recovery_ms: st.reconnect_recovery_ms ?? null, reconnect_recovery_max_ms: st.reconnect_recovery_max_ms ?? null,
+        reconnect_recovery_failures: st.reconnect_recovery_failures ?? 0, delta_buffer_overflow: st.delta_buffer_overflow ?? 0,
+        last_error: st.last_error, per_symbol: st.per_symbol ?? null
       }
     };
   }
+  index.history = historyStats;
   await atomicWrite(path.join(latestDir, "index.json"), JSON.stringify(index, null, 2));
 }
 
@@ -323,6 +351,39 @@ async function writeHistory(): Promise<void> {
 let stopping = false;
 let snapshotTimer: NodeJS.Timeout | null = null;
 let historyTimer: NodeJS.Timeout | null = null;
+let statusTimer: NodeJS.Timeout | null = null;
+const statusLogFile = path.join(platformRoot, "logs", "orderbook-status.jsonl");
+
+function statusSample(): Record<string, any> {
+  const now = Date.now();
+  const exchanges: Record<string, any> = {};
+  for (const ex of watchlists.keys()) {
+    const p = buildExchangePayload(ex, now);
+    const st = stats.get(ex)!;
+    let restAvg = null; let restMax = null; let restUpdates = 0; let restErrors = 0;
+    if (st.per_symbol) {
+      const vals = Object.values(st.per_symbol);
+      restUpdates = vals.reduce((a, v) => a + v.updates, 0);
+      restErrors = vals.reduce((a, v) => a + v.errors, 0);
+      const avgs = vals.map(v => v.avg_interval_ms).filter((x): x is number => typeof x === "number");
+      const maxs = vals.map(v => v.max_interval_ms).filter((x): x is number => typeof x === "number");
+      restAvg = avgs.length ? Math.round(avgs.reduce((a, b) => a + b, 0) / avgs.length) : null;
+      restMax = maxs.length ? Math.max(...maxs) : null;
+    }
+    exchanges[ex] = {
+      watching: p.watching, valid_books: p.ok_count, stale_books: p.stale_count, invalid_books: p.invalid_count, missing_books: p.missing_count,
+      reconnects: st.reconnects, ws_snapshots: st.ws_snapshots ?? 0, book_reinitializations: st.book_reinitializations ?? 0,
+      resync_attempts: st.resync_attempts ?? 0, resync_successes: st.resync_successes ?? 0, resync_failures: st.resync_failures ?? 0,
+      sequence_errors: st.seq_regressions ?? 0, reconnect_recovery_ms: st.reconnect_recovery_ms ?? null, reconnect_recovery_failures: st.reconnect_recovery_failures ?? 0,
+      delta_buffer_overflow: st.delta_buffer_overflow ?? 0, errors: st.errors,
+      rest_updates: restUpdates, rest_errors: restErrors, rest_avg_interval_ms: restAvg, rest_max_interval_ms: restMax
+    };
+  }
+  return { timestamp: now, iso: new Date(now).toISOString(), process_uptime_s: Math.round(process.uptime()), rss_memory: process.memoryUsage().rss, exchanges };
+}
+async function appendStatusLine(): Promise<void> {
+  try { await appendFile(statusLogFile, JSON.stringify(statusSample()) + "\n"); } catch (e) { console.error("[OB] status log failed:", String(e).slice(0, 140)); }
+}
 const stopRequestFile = path.join(platformRoot, "runtime", "stop-ob.request");
 const stopWatcher = setInterval(() => {
   if (existsSync(stopRequestFile)) { try { readFileSync(stopRequestFile); } catch { /* ignore */ } void shutdown("STOP_REQUEST").finally(() => process.exit(0)); }
@@ -335,6 +396,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(stopWatcher);
   if (snapshotTimer) clearInterval(snapshotTimer);
   if (historyTimer) clearInterval(historyTimer);
+  if (statusTimer) clearInterval(statusTimer);
   await Promise.allSettled(stopFns.map(fn => fn()));
   await scheduleLatest().catch(e => console.error("[OB] final snapshot:", e));
   await net.close().catch(() => undefined);
@@ -348,10 +410,15 @@ await mkdir(latestDir, { recursive: true });
 console.log(`[OB][BOOT] node=${nodeId}; proxy=${net.proxyUrl ? "enabled" : "direct"}; snapshot_interval=${cfg.snapshot_interval_ms}ms`);
 snapshotTimer = setInterval(() => void scheduleLatest().catch(e => console.error("[OB] snapshot failed:", e)), Math.max(500, cfg.snapshot_interval_ms));
 historyTimer = setInterval(() => {
-  if (historyBusy) return;
+  if (historyBusy) { historyStats.skipped += 1; return; }
   historyBusy = true;
-  void writeHistory().catch(e => console.error("[OB] history failed:", e)).finally(() => { historyBusy = false; });
+  void writeHistory()
+    .then(() => { historyStats.write_success += 1; historyStats.last_success_at = Date.now(); })
+    .catch(e => { historyStats.write_errors += 1; console.error("[OB] history failed:", e); })
+    .finally(() => { historyBusy = false; });
 }, Math.max(30000, cfg.history_interval_ms));
+statusTimer = setInterval(() => void appendStatusLine(), 30000);
 await new Promise<void>(resolve => setTimeout(resolve, 6000)); // let first pushes arrive
 await scheduleLatest().catch(e => console.error("[OB] initial snapshot failed:", e));
+void appendStatusLine();
 console.log("[OB][BOOT] orderbook engine started");
