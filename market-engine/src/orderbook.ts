@@ -1,13 +1,14 @@
-// G08 order book entry: watches top-N USDT perpetual contracts per exchange, rebuilds L1/L2 top-N books,
-// computes spread / depth / imbalance metrics, writes data/orderbook/latest/<exchange>.json (+index) every
-// snapshot_interval_ms and gz history every history_interval_ms. Graceful stop via runtime/stop-ob.request.
+// G08 order book entry (GPT review 2026-12-21 applied: OB-05 contract specs, OB-06 depth layers, credibility levels).
+// Watches top-N USDT linear perpetual contracts per exchange, rebuilds books, computes native metrics + unified L1/L5/L10/L20
+// notional depth layers, writes data/orderbook/latest/<exchange>.json (+index) every snapshot_interval_ms and gz history
+// every history_interval_ms. Graceful stop via runtime/stop-ob.request.
 import { readFile, mkdir, writeFile, rename, rm } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createNetworkClients } from "./network/proxy.js";
-import { calcMetrics, roundLevels, type RawBook } from "./orderbook/book.js";
+import { calcMetrics, calcDepthLayers, roundLevels, validateBook, type ContractSpec, type RawBook } from "./orderbook/book.js";
 import {
   startOkxOrderBook, startBybitOrderBook, startBitgetOrderBook, startGateOrderBook, startBinanceOrderBook,
   type CollectorStats
@@ -40,6 +41,8 @@ const dataDir = path.join(projectRoot, "data", "orderbook");
 const latestDir = path.join(dataDir, "latest");
 const historyDir = path.join(dataDir, "history");
 const EXCHANGES = ["binance", "okx", "bybit", "bitget", "gate"] as const;
+const NATIVE_LEVELS: Record<string, number> = { binance: 20, okx: 5, bybit: 50, bitget: 15, gate: 20 };
+const SCHEMA_VERSION = "1.1.0";
 
 const DEFAULT_FALLBACK: Record<string, string[]> = {
   binance: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"],
@@ -49,9 +52,90 @@ const DEFAULT_FALLBACK: Record<string, string[]> = {
   gate: ["BTC_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", "DOGE_USDT"]
 };
 
-interface WatchItem { symbol: string; instrumentId: string; }
+const net = createNetworkClients({ proxy: mainConfig.proxy ?? undefined });
+
+// ---------------- OB-05: contract specification layer (only USDT linear perpetuals are admitted) ----------------
+const specs = new Map<string, Map<string, ContractSpec>>();
+for (const ex of EXCHANGES) specs.set(ex, new Map<string, ContractSpec>());
+
+function linearSymbolSpec(exchange: string, symbol: string): ContractSpec | undefined {
+  // Binance / Bybit / Bitget linear perpetual sizes are already denominated in base coin (multiplier 1).
+  if (!/^[A-Z0-9]+USDT$/.test(symbol)) return undefined;
+  const baseAsset = symbol.slice(0, -4);
+  if (!baseAsset) return undefined;
+  return {
+    exchange, nativeSymbol: symbol, baseAsset, quoteAsset: "USDT", settleAsset: "USDT",
+    contractType: "linear_perpetual", sizeUnit: "base", baseMultiplier: 1, linear: true
+  };
+}
+
+function specFor(exchange: string, symbol: string): ContractSpec | undefined {
+  if (exchange === "binance" || exchange === "bybit" || exchange === "bitget") return linearSymbolSpec(exchange, symbol);
+  return specs.get(exchange)?.get(symbol);
+}
+
+async function loadContractSpecs(): Promise<void> {
+  if (cfg.exchanges?.okx !== false) {
+    const map = specs.get("okx")!;
+    let total = 0;
+    try {
+      const r = await net.fetchJson<Record<string, any>>("https://www.okx.com/api/v5/public/instruments?instType=SWAP");
+      const rows = Array.isArray(r?.data) ? r.data : [];
+      total = rows.length;
+      for (const it of rows) {
+        const instId = String(it.instId ?? "");
+        const baseAsset = instId.split("-")[0];
+        const ctVal = Number(it.ctVal);
+        const ctMult = Number(it.ctMult ?? 1);
+        const ok = it.instType === "SWAP" && it.settleCcy === "USDT" && String(it.ctValCcy ?? "") === baseAsset && ctVal > 0 && ctMult > 0;
+        if (!ok || !baseAsset) continue;
+        map.set(instId, {
+          exchange: "okx", nativeSymbol: instId, baseAsset, quoteAsset: "USDT", settleAsset: "USDT",
+          contractType: "linear_perpetual", sizeUnit: "contracts", baseMultiplier: ctVal * ctMult, linear: true
+        });
+      }
+      console.log(`[OB] OKX contract specs: ${map.size} valid / ${total} total (SWAP, settleCcy=USDT, ctValCcy=base)`);
+    } catch (e) {
+      console.error("[OB] OKX contract spec fetch failed (okx order book disabled this run):", String(e).slice(0, 140));
+    }
+  }
+  if (cfg.exchanges?.gate !== false) {
+    const map = specs.get("gate")!;
+    let total = 0;
+    try {
+      const r = await net.fetchJson<unknown>("https://api.gateio.ws/api/v4/futures/usdt/contracts");
+      const rows = (Array.isArray(r) ? r : []) as Array<Record<string, any>>;
+      total = rows.length;
+      for (const it of rows) {
+        const name = String(it.name ?? "");
+        const baseAsset = name.split("_")[0];
+        const qm = Number(it.quanto_multiplier);
+        // Gate /futures/usdt/contracts 只返回 USDT 结算永续（无 settle 字段，结算币由端点决定）；要求 direct 线性、乘数>0、可交易。
+        const ok = String(it.type ?? "") === "direct" && qm > 0 && (it.status === undefined || String(it.status) === "trading");
+        if (!ok || !baseAsset) continue;
+        map.set(name, {
+          exchange: "gate", nativeSymbol: name, baseAsset, quoteAsset: "USDT", settleAsset: "USDT",
+          contractType: "linear_perpetual", sizeUnit: "contracts", baseMultiplier: qm, linear: true
+        });
+      }
+      console.log(`[OB] Gate contract specs: ${map.size} valid / ${total} total (endpoint=usdt, type=direct, status=trading, quanto_multiplier>0)`);
+    } catch (e) {
+      console.error("[OB] Gate contract spec fetch failed (gate order book disabled this run):", String(e).slice(0, 140));
+    }
+  }
+}
+await loadContractSpecs();
+
+// ---------------- watchlist: Top-N by 24h USDT turnover, only contracts that have a valid linear spec ----------------
+interface WatchItem { symbol: string; instrumentId: string; baseMultiplier: number; nativeCapacity: number; }
 
 async function buildWatchlist(exchange: string): Promise<WatchItem[]> {
+  const cap = NATIVE_LEVELS[exchange] ?? 20;
+  const toItem = (symbol: string, id: string): WatchItem | null => {
+    const sp = specFor(exchange, symbol);
+    if (!sp) return null;
+    return { symbol, instrumentId: id, baseMultiplier: sp.baseMultiplier, nativeCapacity: cap };
+  };
   const fallback = (cfg.fallback_symbols?.[exchange] ?? DEFAULT_FALLBACK[exchange] ?? []).slice(0, cfg.top_n);
   try {
     const snap = JSON.parse(await readFile(path.join(projectRoot, "data", "latest", `${exchange}.json`), "utf8")) as Record<string, any>;
@@ -61,24 +145,31 @@ async function buildWatchlist(exchange: string): Promise<WatchItem[]> {
     for (const [id, recs] of Object.entries(instruments)) {
       const t = recs?.ticker;
       if (!t?.native_symbol) continue;
+      const symbol = String(t.native_symbol);
+      if (!specFor(exchange, symbol)) continue; // OB-05: ineligible contracts never enter G08
       const rawTurnover = Number(t?.data?.turnover_24h ?? 0);
       const lastPrice = Number(t?.data?.last_price ?? 0);
       if (!(rawTurnover > 0)) continue;
       // OKX turnover_24h is denominated in base currency; other exchanges report quote (USDT) volume.
       const notional = exchange === "okx" ? rawTurnover * lastPrice : rawTurnover;
-      rows.push({ symbol: String(t.native_symbol), id, turnover: Number.isFinite(notional) ? notional : 0 });
+      rows.push({ symbol, id, turnover: Number.isFinite(notional) ? notional : 0 });
     }
     rows.sort((a, b) => b.turnover - a.turnover);
-    const picked = rows.slice(0, cfg.top_n).map(r => ({ symbol: r.symbol, instrumentId: r.id }));
+    const picked: WatchItem[] = [];
+    for (const r of rows) { if (picked.length >= cfg.top_n) break; const it = toItem(r.symbol, r.id); if (it) picked.push(it); }
     if (picked.length >= Math.min(3, cfg.top_n)) return picked;
-  } catch { /* fall through */ }
-  return fallback.map(s => ({ symbol: s, instrumentId: `${exchange.toUpperCase()}:USDT-PERP:${s}` }));
+  } catch { /* fall through to fallback */ }
+  const fb: WatchItem[] = [];
+  for (const s of fallback) { const it = toItem(s, `${exchange.toUpperCase()}:USDT-PERP:${s}`); if (it) fb.push(it); }
+  return fb;
 }
 
 const watchlists = new Map<string, WatchItem[]>();
 for (const ex of EXCHANGES) {
   if (cfg.exchanges?.[ex] === false) continue;
-  watchlists.set(ex, await buildWatchlist(ex));
+  const wl = await buildWatchlist(ex);
+  if (wl.length === 0) { console.error(`[OB] ${ex}: no eligible USDT-linear instruments (check spec fetch); exchange skipped`); continue; }
+  watchlists.set(ex, wl);
 }
 for (const [ex, w] of watchlists) console.log(`[OB] ${ex}: watching ${w.length} symbols: ${w.map(x => x.symbol).join(",")}`);
 
@@ -86,46 +177,17 @@ const books = new Map<string, Map<string, RawBook>>();
 const stats = new Map<string, CollectorStats>();
 for (const ex of watchlists.keys()) { books.set(ex, new Map()); stats.set(ex, { messages: 0, errors: 0, reconnects: 0, last_error: null }); }
 
-// Contract size → base-coin units (OKX ctVal×ctMult, Gate quanto_multiplier); Binance/Bybit/Bitget linear sizes are already in base coin.
-const sizeMultiplier = new Map<string, Map<string, number>>();
-
 function onBook(b: RawBook): void {
   const m = books.get(b.exchange);
-  if (!m || !watchlists.get(b.exchange)!.some(w => w.symbol === b.nativeSymbol)) return;
-  const k = sizeMultiplier.get(b.exchange)?.get(b.nativeSymbol) ?? 1;
+  const wl = watchlists.get(b.exchange);
+  if (!m || !wl) return;
+  const item = wl.find(w => w.symbol === b.nativeSymbol);
+  if (!item) return;
+  const k = item.baseMultiplier;
   const scale = (lv: Array<[number, number]>): Array<[number, number]> => (k !== 1 ? lv.map(([p, s]) => [p, s * k] as [number, number]) : lv);
   m.set(b.nativeSymbol, { ...b, bids: roundLevels(scale(b.bids).slice(0, 50)), asks: roundLevels(scale(b.asks).slice(0, 50)) });
 }
 
-const net = createNetworkClients({ proxy: mainConfig.proxy ?? undefined });
-
-async function loadMultipliers(): Promise<void> {
-  if (watchlists.has("okx")) {
-    const m = new Map<string, number>();
-    try {
-      const r = await net.fetchJson<Record<string, any>>("https://www.okx.com/api/v5/public/instruments?instType=SWAP");
-      for (const it of (r?.data ?? [])) {
-        const v = Number(it.ctVal) * Number(it.ctMult ?? 1);
-        if (it.instId && v > 0) m.set(String(it.instId), v);
-      }
-      console.log(`[OB] OKX multipliers loaded: ${m.size}`);
-    } catch (e) { console.error("[OB] OKX ctVal fetch failed, using 1:", String(e).slice(0, 140)); }
-    sizeMultiplier.set("okx", m);
-  }
-  if (watchlists.has("gate")) {
-    const g = new Map<string, number>();
-    try {
-      const r = await net.fetchJson<unknown>("https://api.gateio.ws/api/v4/futures/usdt/contracts");
-      for (const it of (Array.isArray(r) ? r : []) as Array<Record<string, any>>) {
-        const v = Number(it.quanto_multiplier);
-        if (it.name && v > 0) g.set(String(it.name), v);
-      }
-      console.log(`[OB] Gate multipliers loaded: ${g.size}`);
-    } catch (e) { console.error("[OB] Gate quanto_multiplier fetch failed, using 1:", String(e).slice(0, 140)); }
-    sizeMultiplier.set("gate", g);
-  }
-}
-await loadMultipliers();
 const stopFns: Array<() => Promise<void>> = [];
 const restPollMs = cfg.rest_poll_ms ?? 1000;
 for (const ex of watchlists.keys()) {
@@ -140,8 +202,9 @@ for (const ex of watchlists.keys()) {
   } catch (e) { console.error(`[OB] ${ex} start failed:`, e); }
 }
 
+let atomicSeq = 0;
 async function atomicWrite(target: string, data: Buffer | string): Promise<void> {
-  const tmp = `${target}.tmp`;
+  const tmp = `${target}.${process.pid}.${++atomicSeq}.tmp`;
   await writeFile(tmp, data);
   try { await rename(tmp, target); } catch { await rm(target, { force: true }); await rename(tmp, target); }
 }
@@ -151,29 +214,51 @@ const staleThreshold = mainConfig.collection?.stale_threshold_ms ?? 15000;
 function buildExchangePayload(exchange: string, now: number): Record<string, any> {
   const wl = watchlists.get(exchange) ?? [];
   const m = books.get(exchange) ?? new Map<string, RawBook>();
+  const nativeCap = NATIVE_LEVELS[exchange] ?? 20;
+  const wantLevels = Math.max(1, Math.min(cfg.levels, nativeCap));
   const out: Record<string, any> = {};
-  let okCount = 0; let staleCount = 0;
+  let okCount = 0; let staleCount = 0; let invalidCount = 0;
   for (const item of wl) {
     const b = m.get(item.symbol);
     if (!b) continue;
-    const levels = Math.max(1, cfg.levels);
-    const bids = b.bids.slice(0, levels);
-    const asks = b.asks.slice(0, levels);
+    const bids = b.bids.slice(0, wantLevels);
+    const asks = b.asks.slice(0, wantLevels);
     const metrics = calcMetrics(bids, asks);
+    const check = validateBook(bids, asks);
     const age = now - b.recvTs;
-    const status = age > staleThreshold ? "STALE" : (bids.length && asks.length ? "OK" : "PARTIAL");
-    if (status === "OK") okCount++; else if (status === "STALE") staleCount++;
+    const stale = age > staleThreshold;
+    const status = stale ? "STALE" : (check.valid ? "OK" : "INVALID");
+    if (status === "OK") okCount++; else if (stale) staleCount++; else invalidCount++;
+    const cred = status === "OK"
+      ? { level: "L2", status: "VALID" }
+      : (status === "STALE" ? { level: "L1", status: "DEGRADED" } : { level: "L0", status: "INVALID" });
     out[item.instrumentId] = {
-      schema_version: "1.0.0",
+      schema_version: SCHEMA_VERSION,
       exchange, instrument_id: item.instrumentId, native_symbol: item.symbol,
-      status, updated_at: b.recvTs, age_ms: Math.max(0, age), exchange_ts: b.exchangeTs, transport: b.transport,
-      seq: b.seq, prev_seq: b.prevSeq, levels_requested: levels, size_unit: "base",
-      bids, asks, metrics
+      status, valid: status === "OK", invalid_reasons: check.reasons,
+      updated_at: b.recvTs, age_ms: Math.max(0, age),
+      exchange_ts: b.exchangeTs, exchange_ts_basis: b.exchangeTsBasis,
+      transport: b.transport, seq: b.seq, prev_seq: b.prevSeq,
+      levels_requested: wantLevels, native_levels_capacity: nativeCap, size_unit: "base", base_multiplier: item.baseMultiplier,
+      bids, asks, metrics,
+      depth_layers: calcDepthLayers(bids, asks),
+      depth_coverage: {
+        bid_levels: bids.length, ask_levels: asks.length,
+        l5: `${Math.min(bids.length, asks.length, 5)}/5`, l10: `${Math.min(bids.length, asks.length, 10)}/10`, l20: `${Math.min(bids.length, asks.length, 20)}/20`
+      },
+      credibility: cred
     };
   }
+  const bookCount = Object.keys(out).length;
+  const missingCount = Math.max(0, wl.length - bookCount);
+  const exCred = okCount > 0 && okCount === wl.length && missingCount === 0 && staleCount === 0 && invalidCount === 0
+    ? { level: "L2", status: "VALID" }
+    : (okCount > 0 ? { level: "L1", status: "DEGRADED" } : { level: "L0", status: "INVALID" });
   return {
-    schema_version: "1.0.0", exchange, node_id: nodeId, created_at: now,
-    watching: wl.length, book_count: Object.keys(out).length, ok_count: okCount, stale_count: staleCount,
+    schema_version: SCHEMA_VERSION, exchange, node_id: nodeId, created_at: now,
+    native_levels_capacity: nativeCap, levels_requested: wantLevels,
+    watching: wl.length, book_count: bookCount, ok_count: okCount, stale_count: staleCount,
+    invalid_count: invalidCount, missing_count: missingCount, credibility: exCred,
     books: out
   };
 }
@@ -181,18 +266,32 @@ function buildExchangePayload(exchange: string, now: number): Record<string, any
 async function writeLatest(): Promise<void> {
   const now = Date.now();
   await mkdir(latestDir, { recursive: true });
-  const index: Record<string, any> = { schema_version: "1.0.0", node_id: nodeId, created_at: now, exchanges: {} };
+  const index: Record<string, any> = { schema_version: SCHEMA_VERSION, node_id: nodeId, created_at: now, exchanges: {} };
   for (const ex of watchlists.keys()) {
     const payload = buildExchangePayload(ex, now);
     await atomicWrite(path.join(latestDir, `${ex}.json`), JSON.stringify(payload));
     const st = stats.get(ex)!;
     index.exchanges[ex] = {
       file: `latest/${ex}.json`, book_count: payload.book_count, ok_count: payload.ok_count, stale_count: payload.stale_count,
-      watching: payload.watching, stats: { messages: st.messages, errors: st.errors, last_error: st.last_error }
+      invalid_count: payload.invalid_count, missing_count: payload.missing_count, watching: payload.watching,
+      native_levels_capacity: payload.native_levels_capacity, levels_requested: payload.levels_requested,
+      credibility: payload.credibility,
+      stats: {
+        messages: st.messages, errors: st.errors, reconnects: st.reconnects, resyncs: st.resyncs ?? 0,
+        seq_regressions: st.seq_regressions ?? 0, last_error: st.last_error, per_symbol: st.per_symbol ?? null
+      }
     };
   }
   await atomicWrite(path.join(latestDir, "index.json"), JSON.stringify(index, null, 2));
 }
+
+// 串行化 latest 写入：定时快照与启动/停止时的写入不得并发（并发 rename 同一目标会 ENOENT 崩进程）。
+let latestChain: Promise<void> = Promise.resolve();
+function scheduleLatest(): Promise<void> {
+  latestChain = latestChain.catch(() => undefined).then(() => writeLatest());
+  return latestChain;
+}
+let historyBusy = false;
 
 async function writeHistory(): Promise<void> {
   const now = Date.now();
@@ -237,7 +336,7 @@ async function shutdown(signal: string): Promise<void> {
   if (snapshotTimer) clearInterval(snapshotTimer);
   if (historyTimer) clearInterval(historyTimer);
   await Promise.allSettled(stopFns.map(fn => fn()));
-  await writeLatest().catch(e => console.error("[OB] final snapshot:", e));
+  await scheduleLatest().catch(e => console.error("[OB] final snapshot:", e));
   await net.close().catch(() => undefined);
   try { await rm(stopRequestFile, { force: true }); } catch { /* ignore */ }
   console.log("[OB][SHUTDOWN] complete");
@@ -247,8 +346,12 @@ process.once("SIGTERM", () => void shutdown("SIGTERM").finally(() => process.exi
 
 await mkdir(latestDir, { recursive: true });
 console.log(`[OB][BOOT] node=${nodeId}; proxy=${net.proxyUrl ? "enabled" : "direct"}; snapshot_interval=${cfg.snapshot_interval_ms}ms`);
-snapshotTimer = setInterval(() => void writeLatest().catch(e => console.error("[OB] snapshot failed:", e)), Math.max(500, cfg.snapshot_interval_ms));
-historyTimer = setInterval(() => void writeHistory().catch(e => console.error("[OB] history failed:", e)), Math.max(30000, cfg.history_interval_ms));
-await new Promise(resolve => setTimeout(resolve, 6000)); // let first pushes arrive
-await writeLatest();
+snapshotTimer = setInterval(() => void scheduleLatest().catch(e => console.error("[OB] snapshot failed:", e)), Math.max(500, cfg.snapshot_interval_ms));
+historyTimer = setInterval(() => {
+  if (historyBusy) return;
+  historyBusy = true;
+  void writeHistory().catch(e => console.error("[OB] history failed:", e)).finally(() => { historyBusy = false; });
+}, Math.max(30000, cfg.history_interval_ms));
+await new Promise<void>(resolve => setTimeout(resolve, 6000)); // let first pushes arrive
+await scheduleLatest().catch(e => console.error("[OB] initial snapshot failed:", e));
 console.log("[OB][BOOT] orderbook engine started");
