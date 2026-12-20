@@ -69,7 +69,35 @@ add('G05', '断网/切代理/杀进程 自愈', 'INFO', `raw_gz_files=${rawGz}�
 const srcPct = totalRec ? (srcOk / totalRec) * 100 : 0;
 add('G06', '来源可追溯', srcPct >= 99 ? 'PASS' : totalRec ? 'FAIL' : 'PENDING', `records_with_source_and_ts=${srcPct.toFixed(2)}%`);
 add('G07', 'COMPLETE/PARTIAL/MISSING/STALE 标记', totalRec && badStatus === 0 ? 'PASS' : totalRec ? 'FAIL' : 'PENDING', `bad_status_records=${badStatus}; records_by_type=${JSON.stringify(fieldCov)}`);
-add('G08', '订单簿快照+增量序列号校验', 'NOT_IMPLEMENTED', '第一批只做 ticker/mark/funding/OI');
+// G08: order book snapshot engine (market-engine/data/orderbook/latest/*.json)
+{
+  const obIndex = readJson(path.join(DATA, 'orderbook', 'latest', 'index.json'), null);
+  if (!obIndex || !obIndex.exchanges) {
+    add('G08', '订单簿快照+增量序列号校验', 'PENDING', 'data/orderbook/latest/index.json 不存在（先运行 scripts/start-orderbook.ps1）');
+  } else {
+    let obEx = 0, obWatching = 0, obOk = 0, obStale = 0, obBad = 0, obCrossed = 0, obErrs = 0;
+    const parts = [];
+    for (const ex of Object.keys(obIndex.exchanges).sort()) {
+      const f = readJson(path.join(DATA, 'orderbook', obIndex.exchanges[ex].file || `latest/${ex}.json`), null);
+      if (!f) continue;
+      obEx += 1;
+      obWatching += f.watching || 0;
+      obOk += f.ok_count || 0;
+      obStale += f.stale_count || 0;
+      for (const b of Object.values(f.books || {})) {
+        if (b?.metrics?.crossed) obCrossed += 1;
+        if (b?.status !== 'OK') obBad += 1;
+      }
+      obErrs += obIndex.exchanges[ex].stats?.errors || 0;
+      parts.push(`${ex}:${f.ok_count || 0}/${f.watching || 0}`);
+    }
+    const ageSec = obIndex.created_at ? Math.round((Date.now() - obIndex.created_at) / 1000) : null;
+    let st = 'PARTIAL';
+    if (ageSec !== null && ageSec > 300) st = 'STALE';
+    else if (obOk > 0 && obCrossed === 0 && obStale === 0 && obBad === 0) st = obOk >= 40 ? 'PASS' : 'PARTIAL';
+    add('G08', '订单簿快照+增量序列号校验', st, `exchanges=${obEx}/5 books_ok=${obOk}/${obWatching} stale=${obStale} non_ok=${obBad} crossed=${obCrossed} errors=${obErrs} index_age_s=${ageSec} [${parts.join(' ')}]`);
+  }
+}
 add('G09', '连续运行 72 小时', 'PENDING', '需真实 72h 运行记录');
 add('G10', '研究任务不阻塞实时采集', 'PASS(by design)', '采集引擎与 tools/ 分析脚本为独立进程');
 
