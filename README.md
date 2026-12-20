@@ -63,7 +63,20 @@ node D:\QuantPlatform\market-engine\scripts\smoke-a3.mjs
 
 ## 验收状态（G01–G10）
 
-G01 PASS ｜ G02 PENDING（history 5 分钟归档，跨节点同步待第二节点）｜ G03 PENDING（需 Actions/VPS 实跑）｜ G04 PENDING（需第二节点）｜ G05 INFO ｜ G06 PASS ｜ G07 PASS ｜ G08 NOT_IMPLEMENTED（订单簿后续批次）｜ G09 PENDING（需真实 72h）｜ G10 PASS
+G01 PASS ｜ G02 PENDING（history 5 分钟归档，跨节点同步待第二节点）｜ G03 PENDING（需 Actions/VPS 实跑）｜ G04 PENDING（需第二节点）｜ G05 INFO ｜ G06 PASS ｜ G07 PASS ｜ G08 PASS（订单簿引擎 5 所 50 合约，2026-12-21 实测）｜ G09 PENDING（需真实 72h）｜ G10 PASS
+
+## G08 订单簿引擎（2026-12-21 已落地并实测）
+
+- 入口：`market-engine/src/orderbook.ts`（`src/orderbook/book.ts` 指标与簿状态、`src/orderbook/collectors.ts` 五所采集器）；配置 `config/orderbook.json`。
+- 监控范围：每所按 `turnover_24h` 取成交额 Top-N（`top_n=10`）USDT 永续；OKX 的 `turnover_24h` 是 base 币计，已乘 `last_price` 换算成 USDT 口径排序。
+- 采集协议：OKX `books5`（WS 全量 5 档快照）、Bybit `orderbook.50`（WS 快照+增量）、Bitget `books15`（WS 全量 15 档快照）、Gate REST `/futures/usdt/order_book` 每 1s、Binance REST `/fapi/v1/depth` 每 1s（本机 Binance WS 不通，沿用 REST）。
+- 订单簿重建：Bybit 增量按每合约更新号 `u` 连续性校验（`u === prevU + 1` 才应用；`u=0` 删除档位；跳号或 delta 先于 snapshot 立即用 REST `/v5/market/orderbook` 重取快照重建，计数在 `resynced`）。
+- 指标字段（`metrics`）：`best_bid/ best_ask/ mid_price/ spread/ spread_bps/ bid_levels/ ask_levels/ bid_depth_size/ ask_depth_size/ bid_depth_notional/ ask_depth_notional/ imbalance/ imbalance_notional/ crossed`。数量统一为 base 币（OKX `ctVal×ctMult`、Gate `quanto_multiplier` 启动时拉取并归一化），`size_unit: "base"`。
+- 产物：`market-engine/data/orderbook/latest/<exchange>.json` + `index.json`（每 `snapshot_interval_ms=2000` 原子重写）；`data/orderbook/history/YYYY/MM/DD/ob-<node>-<ex>-<ts>.json.gz`（每 `history_interval_ms=300000`，保留 7 天）。每条含 `exchange_ts / updated_at / age_ms / transport / seq / prev_seq / status`。
+- 启停：`scripts/start-orderbook.ps1`（写 `runtime/orderbook.pid`，日志 `logs/orderbook.out.log|err.log`）与 `scripts/stop-orderbook.ps1`（写 `runtime/stop-ob.request` 优雅退出，15s 兜底）；`npm run orderbook` 等价于 `node dist/orderbook.js`。
+- 实测（2026-12-21，本机+系统代理）：五所 10/10 合约 OK=50/50、stale 0、crossed 0；BTC 中间价五所互差 ≤7 USD（约 1.5bps）；transcript：okx/bybit/bitget WS 消息 4k/17k/3.7k 条每 50s，binance/gate REST 各 ~0.9k 条；30s 间隔历史 gzip 实测可解压；优雅停止后删除请求文件并落最后一帧。
+- selfcheck：`G08` 已接入 `tools/selfcheck.mjs`，读 `data/orderbook/latest/index.json` 判 PASS/PARTIAL/STALE。
+- 已知限制：OKX 仅 5 档、Bitget 15 档（交易所频道上限）；depth 仅覆盖各自档位数；增量深度的跨所合并不可直接做（协议不同，深度档位不同）。
 
 ## 合稿说明（与 GPT 交付的差异）
 
@@ -89,3 +102,15 @@ G01 PASS ｜ G02 PENDING（history 5 分钟归档，跨节点同步待第二节�
 4. GitHub Actions 免费云采集（0.5–1 天，需 GitHub 仓库）：不适合长期实时采集，用作回归测试/备份；公开仓库免费、私有库 2000 分钟/月，cron 最短 5 分钟且有延迟。
 5. 72h 实跑（最后）：需监控指标；raw 约 6.9GB/72h，建议预留 20GB 磁盘。
 阶段三 数据分析与信号引擎 → 阶段四 模拟交易 → 阶段五 可选自动交易（与采集解耦；GPT 当前不批准实盘自动交易开发）。
+
+## 云端部署结果（2026-12-20/21 已上线）
+
+- GitHub 仓库（公开）：https://github.com/hc791223-maker/quant-platform
+  - GitHub Actions「quant-collector」：每 30 分钟自动跑 90s，手动 workflow_dispatch 可改 duration；跑完自动把 latest/manifest 推到 `data-latest` 分支；artifacts 保留 90 天。
+  - 美国 runner 实测（run 50639678021）：okx / bitget / gate 三家正常采到；**binance HTTP 451、bybit HTTP 403** 被美国 IP 拒（已写进日志）。
+- Cloudflare Worker 网关（已部署）：https://quant-platform-gateway.hc791223.workers.dev
+  - 环境变量：GITHUB_RAW_BASE=https://raw.githubusercontent.com/hc791223-maker/quant-platform/data-latest/market-engine/data ，CACHE_TTL_SEC=15
+  - 路由：/health、/v1/manifest、/v1/latest/<ex>、/v1/instrument/<instrument_id>、/v1/history/YYYY/MM/DD/snapshot-<node>-<ex>-<ts>.json.gz
+  - 实测：/health 200；/v1/manifest 200（entries 来自 gh-actions-001）；/v1/latest/okx 200（559 合约 1671 条，1.06MB）；/v1/instrument/OKX:USDT-PERP:KBLAMINATES-USDT 200（返回 ticker/mark_price/funding_rate 记录）。直连与走代理均 200。
+  - 注：云端 data-latest 目前只有 okx/bitget/gate 三家（美国节点限制）；binance/bybit 需本机或亚洲 VPS 采集后另推。
+- 本机部署备注：wrangler 4.176.0 装在 worker/node_modules（devDependencies）；本机 Windows 缺 @cloudflare/workerd-windows-64 时需从 npmmirror 补装；wrangler login 为 OAuth 设备授权（2 分钟时限），token 保存在 %APPDATA%\xdg.config\.wrangler\config\default.toml；账号需先验证邮箱，workers.dev 子域名 hc791223 已注册（PUT /accounts/<id>/workers/subdomain）。
