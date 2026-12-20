@@ -69,21 +69,32 @@ add('G05', '断网/切代理/杀进程 自愈', 'INFO', `raw_gz_files=${rawGz}�
 const srcPct = totalRec ? (srcOk / totalRec) * 100 : 0;
 add('G06', '来源可追溯', srcPct >= 99 ? 'PASS' : totalRec ? 'FAIL' : 'PENDING', `records_with_source_and_ts=${srcPct.toFixed(2)}%`);
 add('G07', 'COMPLETE/PARTIAL/MISSING/STALE 标记', totalRec && badStatus === 0 ? 'PASS' : totalRec ? 'FAIL' : 'PENDING', `bad_status_records=${badStatus}; records_by_type=${JSON.stringify(fieldCov)}`);
-// G08: order book snapshot engine (market-engine/data/orderbook/latest/*.json) — strict criteria per GPT review 2026-12-21 (OB-07):
-// index_age <= 10s, 50/50 valid books, per-exchange valid >= 9/10, per-book age <= 10s, crossed=0, sorted sides, finite positive values.
+// G08: order book snapshot engine (market-engine/data/orderbook/latest/*.json) — strict criteria per GPT review 2026-12-21 (P0-5):
+// required 5 exchanges complete; index_age<=10s; 50/50 valid; per-exchange>=9/10 and snapshot<=10s; strictly sorted sides (no duplicate prices);
+// finite positive prices/sizes; ws sequence never regresses (sequence_errors reported separately); RESYNCING/INVALID never counted valid.
 {
+  const REQUIRED = ['binance', 'okx', 'bybit', 'bitget', 'gate'];
   const obIndex = readJson(path.join(DATA, 'orderbook', 'latest', 'index.json'), null);
   if (!obIndex || !obIndex.exchanges) {
     add('G08', '订单簿快照+增量序列号校验', 'PENDING', 'data/orderbook/latest/index.json 不存在（先运行 scripts/start-orderbook.ps1）');
   } else {
     const numOk = (lv) => Array.isArray(lv) && lv.length > 0 && lv.every((r) => Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) && r[0] > 0 && r[1] > 0);
-    const sortedOk = (lv, desc) => lv.every((r, i) => i === 0 || (desc ? r[0] <= lv[i - 1][0] : r[0] >= lv[i - 1][0]));
-    let expected = 0, valid = 0, stale = 0, crossed = 0, invalid = 0, missing = 0;
+    const strictSortedOk = (lv, desc) => lv.every((r, i) => i === 0 || (desc ? r[0] < lv[i - 1][0] : r[0] > lv[i - 1][0]));
+    let expected = 0, valid = 0, stale = 0, crossed = 0, invalid = 0, missing = 0, sequenceErrors = 0;
     const perExchange = {};
     const problems = [];
-    for (const ex of Object.keys(obIndex.exchanges).sort()) {
-      const f = readJson(path.join(DATA, 'orderbook', obIndex.exchanges[ex].file || `latest/${ex}.json`), null);
-      if (!f) { problems.push(`${ex}:file_missing`); continue; }
+    let present = 0;
+    for (const ex of REQUIRED) {
+      const meta = obIndex.exchanges[ex];
+      const f = meta ? readJson(path.join(DATA, 'orderbook', meta.file || `latest/${ex}.json`), null) : null;
+      if (!meta) problems.push(`${ex}:not_in_index`);
+      if (!f) {
+        const watchMissing = Number(meta?.watching ?? 10);
+        expected += watchMissing; missing += watchMissing;
+        problems.push(`${ex}:file_missing`);
+        continue;
+      }
+      present += 1;
       const watch = f.watching || 0;
       const books = f.books || {};
       let exValid = 0;
@@ -92,13 +103,15 @@ add('G07', 'COMPLETE/PARTIAL/MISSING/STALE 标记', totalRec && badStatus === 0 
         const bookCrossed = b?.metrics?.crossed === true || (bids.length > 0 && asks.length > 0 && bids[0][0] >= asks[0][0]);
         const ageMs = Number(b?.age_ms);
         const staleB = !Number.isFinite(ageMs) || ageMs > 10000;
-        const badShape = !(numOk(bids) && numOk(asks) && sortedOk(bids, true) && sortedOk(asks, false));
+        const badShape = !(numOk(bids) && numOk(asks) && strictSortedOk(bids, true) && strictSortedOk(asks, false));
+        const resyncBad = b?.resync_state === 'RESYNCING' || b?.status === 'INVALID' || b?.status === 'STALE';
         const ts = b?.exchange_ts;
         const tsBad = !(ts === null || ts === undefined || (Number.isFinite(ts) && ts > 0));
         const seqRegressed = b?.transport === 'websocket' && b?.seq !== null && b?.seq !== undefined && b?.prev_seq !== null && b?.prev_seq !== undefined && Number(b.prev_seq) > 0 && Number(b.seq) < Number(b.prev_seq);
+        if (seqRegressed) sequenceErrors += 1;
         if (bookCrossed) crossed += 1;
-        if (staleB) stale += 1;
-        if (badShape || tsBad) { invalid += 1; continue; }
+        if (staleB && !resyncBad) stale += 1;
+        if (badShape || tsBad || resyncBad) { invalid += 1; continue; }
         if (!bookCrossed && !staleB && !seqRegressed) exValid += 1;
       }
       expected += watch; valid += exValid; missing += Math.max(0, watch - Object.keys(books).length);
@@ -107,9 +120,9 @@ add('G07', 'COMPLETE/PARTIAL/MISSING/STALE 标记', totalRec && badStatus === 0 
       if (f.created_at && Date.now() - f.created_at > 10000) problems.push(`${ex}:snapshot_older_10s`);
     }
     const indexAgeSec = obIndex.created_at ? Math.round((Date.now() - obIndex.created_at) / 1000) : null;
-    const g08 = { status: 'PENDING', expected_books: expected, valid_books: valid, stale_books: stale, crossed_books: crossed, invalid_books: invalid, missing_books: missing, index_age_s: indexAgeSec };
+    const g08 = { status: 'PENDING', expected_exchanges: REQUIRED.length, present_exchanges: present, expected_books: expected, valid_books: valid, stale_books: stale, crossed_books: crossed, invalid_books: invalid, missing_books: missing, sequence_errors: sequenceErrors, index_age_s: indexAgeSec };
     if (indexAgeSec === null || indexAgeSec > 60) { g08.status = 'STALE'; problems.push('index_age_gt_60s'); }
-    else if (indexAgeSec <= 10 && expected > 0 && valid === expected && stale === 0 && crossed === 0 && invalid === 0 && missing === 0 && problems.length === 0) g08.status = 'PASS';
+    else if (present === REQUIRED.length && indexAgeSec <= 10 && expected > 0 && valid === expected && stale === 0 && crossed === 0 && invalid === 0 && missing === 0 && sequenceErrors === 0 && problems.length === 0) g08.status = 'PASS';
     else g08.status = 'DEGRADED';
     add('G08', '订单簿快照+增量序列号校验', g08.status, `${JSON.stringify(g08)} [${Object.entries(perExchange).map(([k, v]) => `${k}:${v}`).join(' ')}]${problems.length ? ' problems=' + problems.join(',') : ''}`);
   }
