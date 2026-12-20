@@ -70,12 +70,16 @@ G01 PASS ｜ G02 PENDING（history 5 分钟归档，跨节点同步待第二节�
 - 入口：`market-engine/src/orderbook.ts`（`src/orderbook/book.ts` 指标与簿状态、`src/orderbook/collectors.ts` 五所采集器）；配置 `config/orderbook.json`。
 - 监控范围：每所按 `turnover_24h` 取成交额 Top-N（`top_n=10`）USDT 永续；OKX 的 `turnover_24h` 是 base 币计，已乘 `last_price` 换算成 USDT 口径排序。
 - 采集协议：OKX `books5`（WS 全量 5 档快照）、Bybit `orderbook.50`（WS 快照+增量）、Bitget `books15`（WS 全量 15 档快照）、Gate REST `/futures/usdt/order_book` 每 1s、Binance REST `/fapi/v1/depth` 每 1s（本机 Binance WS 不通，沿用 REST）。
-- 订单簿重建：Bybit 增量按每合约更新号 `u` 连续性校验（`u === prevU + 1` 才应用；`u=0` 删除档位；跳号或 delta 先于 snapshot 立即用 REST `/v5/market/orderbook` 重取快照重建，计数在 `resynced`）。
-- 指标字段（`metrics`）：`best_bid/ best_ask/ mid_price/ spread/ spread_bps/ bid_levels/ ask_levels/ bid_depth_size/ ask_depth_size/ bid_depth_notional/ ask_depth_notional/ imbalance/ imbalance_notional/ crossed`。数量统一为 base 币（OKX `ctVal×ctMult`、Gate `quanto_multiplier` 启动时拉取并归一化），`size_unit: "base"`。
-- 产物：`market-engine/data/orderbook/latest/<exchange>.json` + `index.json`（每 `snapshot_interval_ms=2000` 原子重写）；`data/orderbook/history/YYYY/MM/DD/ob-<node>-<ex>-<ts>.json.gz`（每 `history_interval_ms=300000`，保留 7 天）。每条含 `exchange_ts / updated_at / age_ms / transport / seq / prev_seq / status`。
+- 订单簿重建（2026-12-21 P0 修复版）：Bybit 增量按每合约更新号 `u` 连续性校验（`u === prevU + 1` 才应用；`u=0` 删除档位）；`u=1` 视为交易所重初始化信号，直接走 REST `/v5/market/orderbook` 重建；resync 期间到达的 delta 进缓冲队列，快照到达后按 `u` 回放，回放不连续则 1s 后重试；计数在 `resyncs`。Binance/Gate REST 改为每合约独立异步轮询（单合约串行无重叠、每次请求 8s 超时报错、失败指数退避 500ms→10s、`Update ID/id` 倒退计数为 `seq_regressions`），`stats.per_symbol` 记录每合约 `updates/errors/avg_interval_ms/max_interval_ms`。OKX/Bitget 增加序列号单调检查，倒退计数 `seq_regressions`。
+- 时间语义：`exchange_ts_basis` 标明来源——Binance `event`（`T||E`）、Gate `last_change`（用 `update` 最后变化时间而非 `current`，不凭它判 stale）、OKX/Bybit/Bitget `event`；stale 判定一律用本地 `age_ms = now - updated_at(接收时间)`。
+- 合约规格校验：仅 USDT 线性永续入 G08。OKX 校验 `instType=SWAP, settleCcy=USDT, ctValCcy==base, ctVal>0`；Gate `/futures/usdt/contracts` 校验 `type=direct, status=trading, quanto_multiplier>0`；Binance/Bybit/Bitget 用 `^[A-Z0-9]+USDT$`。抓不到规格的合约被过滤，不兜底乘数 1。
+- 指标字段（`metrics`）：`best_bid/ best_ask/ mid_price/ spread/ spread_bps/ bid_levels/ ask_levels/ bid_depth_size/ ask_depth_size/ bid_depth_notional/ ask_depth_notional/ imbalance/ imbalance_notional/ crossed`。数量统一为 base 币（`base_multiplier = OKX ctVal×ctMult / Gate quanto_multiplier / 其他 1`），`size_unit: "base"`。
+- 统一深度层 `depth_layers`（L1/L5/L10/L20 notional imbalance）：`available / imbalance_notional / imbalance / bid_notional / ask_notional / levels_used`；档位不足时 `available:false, reason:"INSUFFICIENT_DEPTH"`，不补 0。另有 `native_levels_capacity`（OKX 5 / Bitget 15 / Binance·Gate 20 / Bybit 50）与 `depth_coverage`。信号引擎优先用 L5 notional imbalance。
+- 数据可信度 `credibility`：单簿 `L2 VALID`（status OK）/ `L1 DEGRADED`（STALE）/ `L0 INVALID`（交叉、空簿、价格数量非法）；每所汇总 `invalid_count / missing_count / credibility`。
+- 产物（payload `schema_version 1.1.0`）：`market-engine/data/orderbook/latest/<exchange>.json` + `index.json`（每 `snapshot_interval_ms=2000` 串行原子重写，tmp 文件名带序号防并发冲突）；`data/orderbook/history/YYYY/MM/DD/ob-<node>-<ex>-<ts>.json.gz`（每 `history_interval_ms=300000`，保留 7 天）。
 - 启停：`scripts/start-orderbook.ps1`（写 `runtime/orderbook.pid`，日志 `logs/orderbook.out.log|err.log`）与 `scripts/stop-orderbook.ps1`（写 `runtime/stop-ob.request` 优雅退出，15s 兜底）；`npm run orderbook` 等价于 `node dist/orderbook.js`。
-- 实测（2026-12-21，本机+系统代理）：五所 10/10 合约 OK=50/50、stale 0、crossed 0；BTC 中间价五所互差 ≤7 USD（约 1.5bps）；transcript：okx/bybit/bitget WS 消息 4k/17k/3.7k 条每 50s，binance/gate REST 各 ~0.9k 条；30s 间隔历史 gzip 实测可解压；优雅停止后删除请求文件并落最后一帧。
-- selfcheck：`G08` 已接入 `tools/selfcheck.mjs`，读 `data/orderbook/latest/index.json` 判 PASS/PARTIAL/STALE。
+- 实测（2026-12-21，本机+系统代理，P0 修复后）：五所 10/10 合约 valid=50/50、stale 0、crossed 0、invalid 0、missing 0；OKX 556/571、Gate 1036/1036 合约规格通过；REST 实测更新间隔 Binance≈1005ms、Gate≈1030ms；BTC 中间价五所互差 ≤7 USD（约 1.5bps）。
+- selfcheck：`G08` 已接入 `tools/selfcheck.mjs` 严格版：要求 `index_age ≤ 10s`、`valid_books == expected_books == 50`、stale/crossed/invalid/missing 全 0、每所有效 ≥9/10 且快照 ≤10s、买卖盘严格排序、价格数量有限正数、WS 序列不倒退；不满足即 `DEGRADED`，索引 >60s 为 `STALE`，输出 `{status, expected_books, valid_books, stale_books, crossed_books, invalid_books, missing_books, index_age_s}`。
 - 已知限制：OKX 仅 5 档、Bitget 15 档（交易所频道上限）；depth 仅覆盖各自档位数；增量深度的跨所合并不可直接做（协议不同，深度档位不同）。
 
 ## 合稿说明（与 GPT 交付的差异）
