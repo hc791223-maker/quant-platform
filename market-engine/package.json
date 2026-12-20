@@ -4,12 +4,15 @@
   "private": true,
   "description": "Distributed cryptocurrency market data collection engine",
   "type": "module",
-  "engines": { "node": ">=22.0.0" },
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "orderbook": "node dist/orderbook.js"
   },
   "dependencies": {
     "ws": "8.18.3",
