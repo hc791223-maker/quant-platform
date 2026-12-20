@@ -1,0 +1,10 @@
+# local runtime / build artifacts (not for git)
+market-engine/node_modules/
+market-engine/dist/
+market-engine/data/
+logs/
+runtime/
+reports/
+*.log
+*.pid
+runner-data/
