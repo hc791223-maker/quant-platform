@@ -21,6 +21,13 @@ if (-not $env:HTTPS_PROXY) {
   }
 }
 Remove-Item (Join-Path $root 'runtime\stop-ob.request') -ErrorAction SilentlyContinue
+# keep previous run's 30s status log for audit; new process starts a fresh orderbook-status.jsonl
+$statusLog = Join-Path $logDir 'orderbook-status.jsonl'
+if (Test-Path $statusLog) {
+  $archiveDir = Join-Path $logDir 'archive'
+  New-Item -ItemType Directory -Force -Path $archiveDir | Out-Null
+  Move-Item -Path $statusLog -Destination (Join-Path $archiveDir ("orderbook-status-{0}.jsonl" -f (Get-Date).ToString('yyyyMMdd-HHmmss'))) -Force
+}
 $node = (Get-Command node).Source
 $p = Start-Process -FilePath $node -ArgumentList 'dist/orderbook.js' -WorkingDirectory $eng -WindowStyle Hidden -PassThru `
   -RedirectStandardOutput (Join-Path $logDir 'orderbook.out.log') -RedirectStandardError (Join-Path $logDir 'orderbook.err.log')
