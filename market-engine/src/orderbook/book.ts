@@ -1,5 +1,6 @@
-// G08 order book: shared types, metric calculation and book state helpers.
+// G08 order book: shared types, contract spec, depth layers, metric calculation and book state helpers.
 export type BookTransport = "websocket" | "rest";
+export type ExchangeTsBasis = "event" | "server" | "last_change" | "local";
 
 export interface RawBook {
   exchange: string;
@@ -7,10 +8,41 @@ export interface RawBook {
   bids: Array<[number, number]>;
   asks: Array<[number, number]>;
   exchangeTs: number | null;
+  exchangeTsBasis: ExchangeTsBasis | null;
   recvTs: number;
   transport: BookTransport;
   seq: number | null;
   prevSeq: number | null;
+}
+
+// Unified contract specification (GPT review 2026-12-21: G08 only admits USDT linear perpetuals).
+export interface ContractSpec {
+  exchange: string;
+  nativeSymbol: string;
+  baseAsset: string;
+  quoteAsset: string;
+  settleAsset: string;
+  contractType: string;          // "linear_perpetual"
+  sizeUnit: "base" | "contracts"; // native book size unit before normalization
+  baseMultiplier: number;        // base-coin units per native size unit
+  linear: boolean;
+}
+
+export interface DepthLayer {
+  available: boolean;
+  imbalance_notional: number | null;
+  imbalance: number | null;
+  bid_notional: number | null;
+  ask_notional: number | null;
+  levels_used: number;
+  reason?: string;
+}
+
+export interface DepthLayers {
+  l1: DepthLayer;
+  l5: DepthLayer;
+  l10: DepthLayer;
+  l20: DepthLayer;
 }
 
 export interface BookMetrics {
@@ -34,6 +66,8 @@ const num = (v: unknown): number => {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
 };
+const r6 = (v: number): number => Number(v.toFixed(6));
+const r4 = (v: number): number => Number(v.toFixed(4));
 
 export function toLevels(input: unknown, descending: boolean): Array<[number, number]> {
   if (!Array.isArray(input)) return [];
@@ -100,14 +134,55 @@ export function calcMetrics(bids: Array<[number, number]>, asks: Array<[number, 
     spread_bps: spreadBps === null ? null : Number(spreadBps.toFixed(4)),
     bid_levels: bids.length,
     ask_levels: asks.length,
-    bid_depth_size: Number(bidDepth.toFixed(6)),
-    ask_depth_size: Number(askDepth.toFixed(6)),
-    bid_depth_notional: Number(bidNotional.toFixed(4)),
-    ask_depth_notional: Number(askNotional.toFixed(4)),
-    imbalance: total > 0 ? Number(((bidDepth - askDepth) / total).toFixed(6)) : null,
-    imbalance_notional: totalNotional > 0 ? Number(((bidNotional - askNotional) / totalNotional).toFixed(6)) : null,
+    bid_depth_size: r6(bidDepth),
+    ask_depth_size: r6(askDepth),
+    bid_depth_notional: r4(bidNotional),
+    ask_depth_notional: r4(askNotional),
+    imbalance: total > 0 ? r6((bidDepth - askDepth) / total) : null,
+    imbalance_notional: totalNotional > 0 ? r6((bidNotional - askNotional) / totalNotional) : null,
     crossed: bestBid !== null && bestAsk !== null ? bestBid >= bestAsk : false
   };
+}
+
+// Unified comparison layer (GPT review: do NOT compare raw imbalance across exchanges with different native depths;
+// compute L1/L5/L10/L20 notional imbalance layers; missing depth must be reported as unavailable, never padded with zeros).
+function depthLayer(bids: Array<[number, number]>, asks: Array<[number, number]>, n: number): DepthLayer {
+  const b = bids.slice(0, n);
+  const a = asks.slice(0, n);
+  if (b.length < n || a.length < n) {
+    return { available: false, imbalance_notional: null, imbalance: null, bid_notional: null, ask_notional: null, levels_used: Math.min(b.length, a.length), reason: "INSUFFICIENT_DEPTH" };
+  }
+  const bidN = b.reduce((s, [p, sz]) => s + p * sz, 0);
+  const askN = a.reduce((s, [p, sz]) => s + p * sz, 0);
+  const bidS = b.reduce((s, [, sz]) => s + sz, 0);
+  const askS = a.reduce((s, [, sz]) => s + sz, 0);
+  const totN = bidN + askN;
+  const totS = bidS + askS;
+  return {
+    available: true,
+    imbalance_notional: totN > 0 ? r6((bidN - askN) / totN) : null,
+    imbalance: totS > 0 ? r6((bidS - askS) / totS) : null,
+    bid_notional: r4(bidN),
+    ask_notional: r4(askN),
+    levels_used: n
+  };
+}
+
+export function calcDepthLayers(bids: Array<[number, number]>, asks: Array<[number, number]>): DepthLayers {
+  return { l1: depthLayer(bids, asks, 1), l5: depthLayer(bids, asks, 5), l10: depthLayer(bids, asks, 10), l20: depthLayer(bids, asks, 20) };
+}
+
+// Per-book validity used by selfcheck (GPT: price/size finite positive, bid desc / ask asc, not crossed).
+export function validateBook(bids: Array<[number, number]>, asks: Array<[number, number]>): { valid: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  if (!bids.length || !asks.length) reasons.push("EMPTY_SIDE");
+  const finitePositive = (lv: Array<[number, number]>): boolean => lv.every(([p, s]) => Number.isFinite(p) && Number.isFinite(s) && p > 0 && s > 0);
+  if (!finitePositive(bids)) reasons.push("BAD_BID_VALUES");
+  if (!finitePositive(asks)) reasons.push("BAD_ASK_VALUES");
+  for (let i = 1; i < bids.length; i += 1) if (bids[i][0] > bids[i - 1][0]) { reasons.push("BIDS_NOT_DESC"); break; }
+  for (let i = 1; i < asks.length; i += 1) if (asks[i][0] < asks[i - 1][0]) { reasons.push("ASKS_NOT_ASC"); break; }
+  if (bids.length && asks.length && bids[0][0] >= asks[0][0]) reasons.push("CROSSED");
+  return { valid: reasons.length === 0, reasons };
 }
 
 export function roundLevels(levels: Array<[number, number]>): Array<[number, number]> {
