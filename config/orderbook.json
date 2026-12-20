@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "node_id": "node-local-001",
+  "top_n": 10,
+  "levels": 20,
+  "snapshot_interval_ms": 2000,
+  "history_interval_ms": 300000,
+  "rest_poll_ms": 1000,
+  "exchanges": {
+    "binance": true,
+    "okx": true,
+    "bybit": true,
+    "bitget": true,
+    "gate": true
+  }
+}
