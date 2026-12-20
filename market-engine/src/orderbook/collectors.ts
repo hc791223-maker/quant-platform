@@ -47,6 +47,7 @@ export function startOkxOrderBook(symbols: string[], nodeId: string, net: Networ
     name: "OB-OKX",
     url: "wss://ws.okx.com:8443/ws/v5/public",
     options: adapterOptions(nodeId, symbols, net),
+    onOpen: (_ws, reconnect) => { if (reconnect) stats.reconnects += 1; },
     subscribe: ws => {
       const args = symbols.map(instId => ({ channel: "books5", instId }));
       for (let i = 0; i < args.length; i += 30) ws.send(JSON.stringify({ op: "subscribe", args: args.slice(i, i + 30) }));
@@ -291,6 +292,7 @@ export function startBitgetOrderBook(symbols: string[], nodeId: string, net: Net
     name: "OB-BITGET",
     url: "wss://ws.bitget.com/v2/ws/public",
     options: adapterOptions(nodeId, symbols, net),
+    onOpen: (_ws, reconnect) => { if (reconnect) stats.reconnects += 1; },
     subscribe: ws => {
       const args = symbols.map(instId => ({ instType: "USDT-FUTURES", channel: "books15", instId }));
       for (let i = 0; i < args.length; i += 10) ws.send(JSON.stringify({ op: "subscribe", args: args.slice(i, i + 10) }));
